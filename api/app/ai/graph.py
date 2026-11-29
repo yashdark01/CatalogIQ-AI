@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from typing import Any, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -34,20 +36,23 @@ class EnrichmentOutput(BaseModel):
     brand: EvidenceField | None = None
     model_number: EvidenceField | None = None
     category_path: str | None = None
-    extracted_attributes: dict[str, EvidenceField] = Field(default_factory=dict)
-    warnings: list[str] = Field(default_factory=list)
+    extracted_attributes: dict[str, EvidenceField] | None = Field(default_factory=dict)
+    warnings: list[str] | None = Field(default_factory=list)
 
 
 class EnrichmentState(TypedDict, total=False):
     raw_data: dict[str, Any]
     normalized_data: dict[str, Any]
     evidence_keys: set[str]
+    source_text_map: dict[str, str]
     evidence_text: str
     llm_output: dict[str, Any]
     validated_output: dict[str, Any]
     has_unsupported_ai_claim: bool
     quality_score: int
     route_decision: str
+    node_latencies_ms: dict[str, float]
+    token_usage: dict[str, int]
 
 
 def calculate_quality_score(product: dict[str, Any], enriched: dict[str, Any]) -> int:
@@ -90,39 +95,113 @@ def build_enrichment_graph(llm: BaseChatModel):
     """Build the 4-node LangGraph enrichment & quality-scoring workflow."""
 
     def load_evidence(state: EnrichmentState) -> EnrichmentState:
+        t_start = time.perf_counter()
         raw = state.get("raw_data") or {}
         norm = state.get("normalized_data") or {}
-        keys = set(raw.keys()) | set(norm.keys()) | {"title", "description", "brand", "attributes"}
+        norm_attrs = norm.get("attributes") if isinstance(norm.get("attributes"), dict) else {}
+        keys = set(raw.keys()) | set(norm.keys()) | set(norm_attrs.keys()) | {"title", "description", "brand", "attributes"}
         keys |= {f"raw_data.{k}" for k in raw.keys()}
         keys |= {f"normalized_data.{k}" for k in norm.keys()}
         keys |= {f"attributes.{k}" for k in raw.keys()}
+        keys |= {f"attributes.{k}" for k in norm_attrs.keys()}
+        keys |= {f"normalized_data.attributes.{k}" for k in norm_attrs.keys()}
 
         payload = {"normalized_data": norm, "raw_data": raw}
+        full_text = json.dumps(payload, ensure_ascii=False, default=str).lower()
+        source_text_map: dict[str, str] = {"attributes": full_text}
+        for k, v in raw.items():
+            s = str(v or "").lower()
+            source_text_map[k] = s
+            source_text_map[f"raw_data.{k}"] = s
+            source_text_map[f"attributes.{k}"] = s
+        for k, v in norm.items():
+            s = str(v or "").lower()
+            prev = source_text_map.get(k, "")
+            source_text_map[k] = f"{prev} {s}".strip()
+            source_text_map[f"normalized_data.{k}"] = s
+        for k, v in norm_attrs.items():
+            s = str(v or "").lower()
+            prev = source_text_map.get(k, "")
+            source_text_map[k] = f"{prev} {s}".strip()
+            source_text_map[f"attributes.{k}"] = s
+            source_text_map[f"normalized_data.attributes.{k}"] = s
+
+        latencies = dict(state.get("node_latencies_ms") or {})
+        latencies["load_evidence"] = round((time.perf_counter() - t_start) * 1000, 3)
         return {
             "evidence_keys": keys,
+            "source_text_map": source_text_map,
             "evidence_text": json.dumps(payload, ensure_ascii=False, default=str),
+            "node_latencies_ms": latencies,
         }
 
     async def extract_and_classify(state: EnrichmentState) -> EnrichmentState:
+        t_start = time.perf_counter()
         structured_llm = llm.with_structured_output(EnrichmentOutput)
         messages = [
             SystemMessage(content=SYSTEM_PROMPT),
             HumanMessage(content=f"Extract structured attributes from:\n{state['evidence_text']}"),
         ]
-        result = await structured_llm.ainvoke(messages)
+        try:
+            result = await structured_llm.ainvoke(messages)
+        except Exception as exc:
+            out = EnrichmentOutput(
+                warnings=[f"LLM structured output failed ({type(exc).__name__}); routed to manual review."]
+            ).model_dump()
+            latencies = dict(state.get("node_latencies_ms") or {})
+            latencies["extract_and_classify"] = round((time.perf_counter() - t_start) * 1000, 3)
+            return {
+                "llm_output": out,
+                "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "node_latencies_ms": latencies,
+            }
         if isinstance(result, BaseModel):
             out = result.model_dump()
         elif isinstance(result, dict):
             out = result
         else:
             out = EnrichmentOutput().model_dump()
-        return {"llm_output": out}
+
+        usage = getattr(result, "usage_metadata", None) or {}
+        if not usage and isinstance(result, dict):
+            usage = result.get("usage_metadata") or {}
+        prompt_t = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        comp_t = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        total_t = int(usage.get("total_tokens") or (prompt_t + comp_t))
+        latencies = dict(state.get("node_latencies_ms") or {})
+        latencies["extract_and_classify"] = round((time.perf_counter() - t_start) * 1000, 3)
+        return {
+            "llm_output": out,
+            "token_usage": {
+                "prompt_tokens": prompt_t,
+                "completion_tokens": comp_t,
+                "total_tokens": total_t,
+            },
+            "node_latencies_ms": latencies,
+        }
 
     def validate_output(state: EnrichmentState) -> EnrichmentState:
+        t_start = time.perf_counter()
         raw_out = dict(state.get("llm_output") or {})
         allowed_keys = state.get("evidence_keys") or set()
+        source_map = state.get("source_text_map") or {}
         unsupported = False
         warnings = list(raw_out.get("warnings") or [])
+
+        def _is_grounded(value: Any, src: str) -> bool:
+            val_str = str(value).strip().lower()
+            if not val_str:
+                return False
+            haystack = source_map.get(src, "")
+            if not haystack:
+                return False
+            if val_str in haystack:
+                return True
+            val_tokens = re.findall(r"[a-z0-9]+", val_str)
+            if not val_tokens:
+                return False
+            hay_tokens = set(re.findall(r"[a-z0-9]+", haystack))
+            return all(tok in hay_tokens for tok in val_tokens)
 
         def _check_field(field: dict[str, Any] | None, name: str) -> dict[str, Any] | None:
             nonlocal unsupported
@@ -132,6 +211,12 @@ def build_enrichment_graph(llm: BaseChatModel):
             if src not in allowed_keys:
                 unsupported = True
                 warnings.append(f"Dropped unsupported claim for '{name}' (unknown source '{src}').")
+                return None
+            if not _is_grounded(field.get("value"), src):
+                unsupported = True
+                warnings.append(
+                    f"Dropped ungrounded claim for '{name}' (value '{field.get('value')}' not found in '{src}')."
+                )
                 return None
             return field
 
@@ -148,12 +233,16 @@ def build_enrichment_graph(llm: BaseChatModel):
             if checked is not None:
                 validated["extracted_attributes"][attr_name] = checked
 
+        latencies = dict(state.get("node_latencies_ms") or {})
+        latencies["validate_output"] = round((time.perf_counter() - t_start) * 1000, 3)
         return {
             "validated_output": validated,
             "has_unsupported_ai_claim": unsupported,
+            "node_latencies_ms": latencies,
         }
 
     def calculate_quality(state: EnrichmentState) -> EnrichmentState:
+        t_start = time.perf_counter()
         norm = state.get("normalized_data") or {}
         validated = state.get("validated_output") or {}
         score = calculate_quality_score(norm, validated)
@@ -162,7 +251,13 @@ def build_enrichment_graph(llm: BaseChatModel):
             has_unsupported_ai_claim=bool(state.get("has_unsupported_ai_claim")),
             has_warnings=bool(validated.get("warnings")),
         )
-        return {"quality_score": score, "route_decision": decision}
+        latencies = dict(state.get("node_latencies_ms") or {})
+        latencies["calculate_quality"] = round((time.perf_counter() - t_start) * 1000, 3)
+        return {
+            "quality_score": score,
+            "route_decision": decision,
+            "node_latencies_ms": latencies,
+        }
 
     workflow = StateGraph(EnrichmentState)
     workflow.add_node("load_evidence", load_evidence)
@@ -186,6 +281,7 @@ async def run_enrichment(
     llm: BaseChatModel | None = None,
 ) -> dict[str, Any]:
     """Run the LangGraph enrichment pipeline using the chosen (or default Groq) model."""
+    t0 = time.perf_counter()
     chat_model = llm or get_chat_model(provider=provider, model=model)
     graph = build_enrichment_graph(chat_model)
     final_state = await graph.ainvoke(
@@ -194,9 +290,17 @@ async def run_enrichment(
             "normalized_data": normalized_data,
         }
     )
+    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
     return {
         "validated_output": final_state.get("validated_output") or {},
         "has_unsupported_ai_claim": bool(final_state.get("has_unsupported_ai_claim")),
         "quality_score": int(final_state.get("quality_score") or 0),
         "route_decision": final_state.get("route_decision") or "NEEDS_REVIEW",
+        "latency_ms": latency_ms,
+        "node_latencies_ms": final_state.get("node_latencies_ms") or {},
+        "token_usage": final_state.get("token_usage") or {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        },
     }

@@ -6,8 +6,8 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 
 ## Key Capabilities
 
-- **Single & Multi-Supplier Ingestion (`/catalog`, `/imports/new`):** Upload `.csv`, `.xlsx`, and `.json` files (up to 20 MB) stored in MinIO S3, with `Idempotency-Key` + SHA-256 deduplication and automatic missing-supplier detection (`AWAITING_APPROVAL` -> `CREATE` / `SKIP`).
-- **Versioned Column Mapping (`/suppliers/[id]/mappings`):** Map supplier-specific headers to canonical fields (`supplier_sku`, `title`, `price`, `currency`, `brand`, `barcode`, `description`) with auto-detected aliases and automatic preservation of extra columns in `attributes` JSONB.
+- **Single & Multi-Supplier Ingestion (`/catalog`, `/imports/new`):** Upload `.csv`, `.xlsx`, and `.json` files (up to 20 MB) through the **6-Step Horizontal Import & Mapping Wizard** (`Upload -> Preprocessing -> AutoMapping -> Cleanup -> Review -> Submit`) or `/catalog` multi-supplier inspect (`AWAITING_APPROVAL` -> `CREATE` / `SKIP`).
+- **Intelligent Schema Mapping Engine (`/suppliers/[id]/mappings`, `/api/v1/mappings/*`):** Bounded file profiling, header normalisation & collision detection, curated aliases (`product_name -> title`), semantic ranking, timeout-safe LLM fallback, schema drift detection, and versioned supplier profiles.
 - **Real-Time Worker & SSE Progress (`/imports/[id]`):** Asynchronous Redis Streams worker (`catalog:imports`) with lease locking, live Server-Sent Events (SSE), cancel, retry, rename, and cascade delete.
 - **Grounded Multi-Provider AI Enrichment:** LangGraph pipeline (`extract_and_classify` + claim grounding) supporting **Groq** (`openai/gpt-oss-120b` default), **OpenAI**, **Anthropic**, and **Google Gemini**.
 - **Deterministic & Fuzzy Entity Matching:** Exact barcode (`gtin`/`ean`/`upc`) auto-merging into `CanonicalProduct` + `SupplierOffer`, with variant-conflict detection routing ambiguous matches to HITL review.
@@ -22,6 +22,7 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 | :--- | :--- |
 | [Product Requirements Document (PRD)](docs/PRD.md) | Product vision, RBAC roles, functional & non-functional requirements, production roadmap |
 | [Technical Architecture](docs/ARCHITECTURE.md) | 6-service topology, repository layout, data flow, and engineering patterns |
+| [Intelligent Schema Mapping Engine](docs/INTELLIGENT_SCHEMA_MAPPING_DESIGN.md) | Hybrid rules + semantic + LLM schema mapping & 6-step wizard specification |
 | [System, User Flow, Sequence & Workflow Diagrams](docs/DIAGRAMS.md) | Mermaid diagrams with detailed theory & explanations |
 | [API Reference](docs/API_REFERENCE.md) | Complete specification of all 32 endpoints, payloads, and error codes |
 | [Setup, Testing & Production Readiness](docs/DEPLOYMENT_AND_TESTING.md) | Testing breakdown (73 pytest cases) and production hardening checklist |

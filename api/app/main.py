@@ -6,11 +6,13 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.routes import ai, auth, catalog
+from app.api.routes import ai, auth, catalog, mappings
+from app.core.db import get_db
 from app.core.storage import ensure_bucket
 
 logging.basicConfig(
@@ -130,6 +132,7 @@ async def generic_exception_handler(request: Request, exc: Exception):
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["auth"])
 app.include_router(catalog.router, prefix="/api/v1/catalog", tags=["catalog"])
 app.include_router(ai.router, prefix="/api/v1/ai", tags=["ai"])
+app.include_router(mappings.router, prefix="/api/v1", tags=["mappings"])
 
 
 @app.get("/health")
@@ -172,3 +175,37 @@ async def health(request: Request):
         status_code=200 if all_ok else 503,
         content={"data": checks, "request_id": request_id},
     )
+
+
+@app.get("/metrics")
+async def metrics(request: Request, db: AsyncSession = Depends(get_db)):
+    """Operational metrics snapshot for monitoring & observability."""
+    from app.models import ChannelListing, ImportJob, ReviewTask
+    import sqlalchemy as sa
+
+    imports_by_status = dict(
+        (
+            await db.execute(
+                sa.select(ImportJob.status, sa.func.count(ImportJob.id)).group_by(ImportJob.status)
+            )
+        ).all()
+    )
+    pending_reviews = (
+        await db.execute(
+            sa.select(sa.func.count(ReviewTask.id)).where(ReviewTask.status == "PENDING")
+        )
+    ).scalar_one()
+    published_listings = (
+        await db.execute(
+            sa.select(sa.func.count(ChannelListing.id)).where(ChannelListing.status == "PUBLISHED")
+        )
+    ).scalar_one()
+
+    return {
+        "data": {
+            "imports_by_status": imports_by_status,
+            "pending_reviews": int(pending_reviews),
+            "published_listings": int(published_listings),
+        },
+        "request_id": request.headers.get("X-Request-Id", ""),
+    }

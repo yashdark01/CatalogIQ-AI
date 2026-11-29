@@ -170,8 +170,32 @@ class SupplierMappingProfile(Base):
     tenant_id: Mapped[str] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=False)
     supplier_id: Mapped[str] = mapped_column(String(36), ForeignKey("suppliers.id"), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
+    profile_name: Mapped[str] = mapped_column(String(255), nullable=False, default="Default Profile")
+    source_schema: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    source_schema_fingerprint: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     fields: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    canonical_schema_version: Mapped[str] = mapped_column(String(64), nullable=False, default="1.0")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="approved")
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class ImportMappingRun(Base):
+    __tablename__ = "import_mapping_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=False)
+    supplier_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("suppliers.id"), nullable=True)
+    import_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("import_jobs.id"), nullable=True)
+    profile_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("supplier_mapping_profiles.id"), nullable=True
+    )
+    source_schema: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    suggestions: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    warnings: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="review_required")
+    reviewed_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 

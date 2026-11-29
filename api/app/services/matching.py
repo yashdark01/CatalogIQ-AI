@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import CanonicalProduct, ProductIdentifier
 
-ALGORITHM_VERSION = "1.0"
+ALGORITHM_VERSION = "1.1"
 VARIANT_KEYS = ("size", "colour", "color", "capacity", "voltage", "pack_quantity")
 
 
@@ -23,6 +24,14 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     if not a or not b:
         return 0.0
     return len(a & b) / len(a | b)
+
+
+def _title_similarity(t1: str | None, t2: str | None) -> float:
+    if not t1 or not t2:
+        return 0.0
+    jacc = _jaccard(_tokens(t1), _tokens(t2))
+    seq = SequenceMatcher(None, t1.strip().lower(), t2.strip().lower()).ratio()
+    return round(0.6 * jacc + 0.4 * seq, 4)
 
 
 def _has_variant_conflict(incoming_attrs: dict[str, Any], cand_attrs: dict[str, Any]) -> bool:
@@ -39,13 +48,22 @@ def _has_variant_conflict(incoming_attrs: dict[str, Any], cand_attrs: dict[str, 
 
 
 def score_candidate(features: dict[str, float]) -> float:
-    weights = {
-        "identifier": 0.35,
-        "brand": 0.15,
-        "model": 0.20,
-        "title": 0.15,
-        "attributes": 0.15,
-    }
+    if features.get("identifier", 0.0) > 0.0:
+        weights = {
+            "identifier": 0.35,
+            "brand": 0.15,
+            "model": 0.20,
+            "title": 0.15,
+            "attributes": 0.15,
+        }
+    else:
+        # Stage B (no exact barcode): re-normalize weights over available signals so sum == 1.0
+        weights = {
+            "brand": 0.25,
+            "model": 0.25,
+            "title": 0.35,
+            "attributes": 0.15,
+        }
     score = sum(weights[k] * features.get(k, 0.0) for k in weights)
     return round(max(0.0, min(score, 1.0)), 4)
 
@@ -90,9 +108,28 @@ async def match_supplier_product(
                     )
                 return (cand.id, 1.0, "AUTO_MATCH", ["Exact barcode identifier match"])
 
-    # Stage B: Candidate retrieval within tenant
-    stmt = select(CanonicalProduct).where(CanonicalProduct.tenant_id == tenant_id).limit(100)
-    cands = (await db.execute(stmt)).scalars().all()
+    # Stage B: Pre-filtered candidate retrieval within tenant (brand, model, or top title tokens)
+    title_toks = _tokens(title)
+    top_toks = sorted((t for t in title_toks if len(t) >= 3), key=len, reverse=True)[:3]
+    filters = []
+    if brand and brand.strip():
+        filters.append(CanonicalProduct.brand.ilike(brand.strip()))
+    if model_number and model_number.strip():
+        filters.append(CanonicalProduct.model.ilike(model_number.strip()))
+    for tok in top_toks:
+        filters.append(CanonicalProduct.canonical_title.ilike(f"%{tok}%"))
+
+    cands = []
+    if filters:
+        stmt = (
+            select(CanonicalProduct)
+            .where(CanonicalProduct.tenant_id == tenant_id, or_(*filters))
+            .limit(100)
+        )
+        cands = (await db.execute(stmt)).scalars().all()
+    if not cands:
+        stmt = select(CanonicalProduct).where(CanonicalProduct.tenant_id == tenant_id).limit(100)
+        cands = (await db.execute(stmt)).scalars().all()
     if not cands:
         return (None, 0.0, "NEW_PRODUCT", ["No existing canonical products in tenant"])
 
@@ -101,7 +138,6 @@ async def match_supplier_product(
     best_evidence: list[str] = []
     variant_conflict = False
 
-    title_toks = _tokens(title)
     attr_keys = set(attributes.keys())
 
     for cand in cands:
@@ -126,8 +162,8 @@ async def match_supplier_product(
         if model_match:
             ev.append("Model identifier matches")
 
-        title_sim = _jaccard(title_toks, _tokens(cand.canonical_title))
-        if title_sim >= 0.6:
+        title_sim = _title_similarity(title, cand.canonical_title)
+        if title_sim >= 0.55:
             ev.append(f"Title similarity {title_sim:.2f}")
 
         cand_attr_keys = set((cand.attributes or {}).keys())
@@ -152,14 +188,14 @@ async def match_supplier_product(
             best_evidence = ev
             variant_conflict = _has_variant_conflict(attributes, cand.attributes or {})
 
-    if best_cand is None or best_score < 0.75:
+    if best_cand is None or best_score < 0.60:
         return (None, best_score, "NEW_PRODUCT", best_evidence or ["Below match threshold"])
 
     if variant_conflict:
         best_evidence.append("Variant attribute differs — cannot auto-merge")
         return (best_cand.id, min(best_score, 0.90), "REVIEW", best_evidence)
 
-    if best_score >= 0.95:
+    if best_score >= 0.90:
         return (best_cand.id, best_score, "AUTO_MATCH", best_evidence)
 
     return (best_cand.id, best_score, "REVIEW", best_evidence)

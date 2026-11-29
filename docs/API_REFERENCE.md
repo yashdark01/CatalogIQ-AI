@@ -85,3 +85,17 @@ All endpoints (except `GET /health`, `POST /api/v1/auth/login`, and `POST /api/v
 | `GET` | `/api/v1/catalog/listings` | Any | `200` | Lists `ChannelListing` records. |
 | `POST` | `/api/v1/catalog/listings/{listing_id}/reconcile` | Any | `200` | Queries remote adapter status. `404`, `409 "Listing has no external_listing_id to reconcile"`. |
 | `GET` | `/api/v1/catalog/dashboard` | Any | `200` | Returns pipeline KPI counts (`suppliers`, `imports`, `pending_reviews`, `canonical_products`, `approved_products`, `published_listings`). |
+| `GET` | `/metrics` | Public | `200` | Operational metrics snapshot (`imports_by_status`, `pending_reviews`, `published_listings`). |
+
+---
+
+## 7. Intelligent Schema Mapping & Drift Validation
+
+| Method | Path | Roles | Success | Description & Key Failure Cases |
+| :--- | :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/mappings/suggest` | `IMPORT_ALLOWED_ROLES` | `200` | Multipart `file` (or `import_id`) + `supplier_id`, `use_saved_profile`, `use_llm`. Profiles columns, applies alias/semantic/LLM suggestions, validates types/ambiguity, and detects schema drift. |
+| `GET` | `/api/v1/mappings/{mapping_run_id}` | Supplier access | `200` | Retrieves a mapping run with profiled columns, suggestions, and warnings. `404 "Mapping run not found"`. |
+| `PATCH` | `/api/v1/mappings/{mapping_run_id}` | `IMPORT_ALLOWED_ROLES` | `200` | Body: `{mappings}`. Re-validates edited/ignored column mappings. |
+| `POST` | `/api/v1/mappings/{mapping_run_id}/approve` | `IMPORT_ALLOWED_ROLES` | `200` | Body: `{save_profile, profile_name}`. Approves mapping run, optionally saves a versioned `SupplierMappingProfile`, and writes `AuditEvent`. `422` if `blocked`. |
+| `POST` | `/api/v1/mappings/{mapping_run_id}/reject` | `IMPORT_ALLOWED_ROLES` | `200` | Marks mapping run `rejected`. |
+| `POST` | `/api/v1/suppliers/{supplier_id}/mapping-profiles/{profile_id}/validate` | Supplier access | `200` | Multipart `file`. Checks incoming file against a saved profile for schema drift (`added`, `removed`, `type_changed`). |

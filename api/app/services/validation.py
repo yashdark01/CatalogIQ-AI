@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+BARCODE_RE = re.compile(r"^\d{8,14}$")
 
 KNOWN_CANONICAL_FIELDS = (
     "supplier_sku",
@@ -42,7 +43,7 @@ def _clean_str(val: Any) -> str | None:
 
 
 FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
-    "title": ("product_title", "item_name", "name"),
+    "title": ("product_title", "product_name", "item_name", "name"),
     "barcode": ("gtin", "ean", "upc"),
     "description": ("product_description", "desc"),
 }
@@ -131,6 +132,35 @@ def validate_and_normalise_row(
     brand = _clean_str(mapped.get("brand"))
     description = _clean_str(mapped.get("description"))
     barcode = _clean_str(mapped.get("barcode"))
+
+    if barcode is not None and not BARCODE_RE.match(barcode):
+        return (
+            "FAILED",
+            sku,
+            None,
+            "INVALID_BARCODE",
+            f"Barcode/GTIN '{barcode}' must be 8-14 digits.",
+        )
+
+    attrs = mapped["attributes"]
+    if "stock_quantity" in attrs:
+        try:
+            if Decimal(str(attrs["stock_quantity"])) < 0:
+                return ("FAILED", sku, None, "NEGATIVE_STOCK", "stock_quantity cannot be negative.")
+        except InvalidOperation:
+            return ("FAILED", sku, None, "INVALID_STOCK", f"Invalid stock_quantity '{attrs['stock_quantity']}'.")
+
+    if "weight_kg" in attrs:
+        try:
+            if Decimal(str(attrs["weight_kg"])) < 0:
+                return ("FAILED", sku, None, "INVALID_WEIGHT", "weight_kg cannot be negative.")
+        except InvalidOperation:
+            return ("FAILED", sku, None, "INVALID_WEIGHT", f"Invalid weight_kg '{attrs['weight_kg']}'.")
+
+    if "image_url" in attrs:
+        img = str(attrs["image_url"]).strip()
+        if img and not (img.startswith("http://") or img.startswith("https://")):
+            return ("FAILED", sku, None, "INVALID_IMAGE_URL", f"Invalid image_url '{img}'.")
 
     validated = SupplierProductInput(
         supplier_sku=sku,

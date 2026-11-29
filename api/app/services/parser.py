@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import json
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 from openpyxl import load_workbook
 
@@ -143,3 +143,31 @@ def read_batches(
             batch = []
     if batch:
         yield batch
+
+
+def read_csv_stream(stream: BinaryIO, batch_size: int = 500) -> Iterator[list[tuple[int, dict]]]:
+    """Stream CSV rows in bounded chunks without decoding the entire file into a single string."""
+    wrapper = io.TextIOWrapper(stream, encoding="utf-8-sig", errors="strict")
+    try:
+        reader = csv.reader(wrapper)
+        try:
+            raw_headers = next(reader)
+        except StopIteration as exc:
+            raise FileParseError("CSV file has no header row.") from exc
+        except UnicodeDecodeError as exc:
+            raise FileParseError("File is not valid UTF-8 text.") from exc
+
+        headers = _validate_headers(raw_headers)
+        batch: list[tuple[int, dict]] = []
+        for idx, values in enumerate(reader, start=1):
+            if not values or all(v.strip() == "" for v in values):
+                continue
+            row = {headers[i]: (values[i] if i < len(values) else "") for i in range(len(headers))}
+            batch.append((idx, row))
+            if len(batch) >= batch_size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+    finally:
+        wrapper.detach()

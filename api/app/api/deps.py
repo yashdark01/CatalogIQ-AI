@@ -58,3 +58,19 @@ async def require_supplier_access(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No access to this supplier",
         )
+
+
+async def get_accessible_supplier_ids(
+    user: User,
+    db: AsyncSession,
+) -> list[str] | None:
+    """Return assigned supplier IDs for supplier_operator, or None for tenant-wide roles."""
+    if user.role != "supplier_operator":
+        return None
+    res = await db.execute(
+        select(SupplierMembership.supplier_id).where(
+            SupplierMembership.tenant_id == user.tenant_id,
+            SupplierMembership.user_id == user.id,
+        )
+    )
+    return list(res.scalars().all())

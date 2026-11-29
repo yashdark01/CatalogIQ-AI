@@ -32,7 +32,10 @@ flowchart LR
 | `api/app/api/deps.py` | Cookie JWT authentication (`get_current_user`), role checks (`IMPORT_ALLOWED_ROLES`), and supplier membership enforcement (`require_supplier_access`). |
 | `api/app/api/routes/auth.py` | Login, logout, and `/me` endpoints. |
 | `api/app/api/routes/ai.py` | Supported AI provider/model discovery (`GET /api/v1/ai/models`). |
-| `api/app/api/routes/catalog.py` | All 27 catalogue, supplier, mapping, import, inspect, product, review, audit, listing, and dashboard endpoints. |
+| `api/app/api/routes/catalog.py` | Catalogue, supplier, mapping, import, inspect, product, review, audit, listing, and dashboard endpoints. |
+| `api/app/api/routes/mappings.py` | Intelligent Schema Mapping Engine endpoints (`/mappings/suggest`, `/approve`, `/reject`, schema drift validation). |
+| `api/app/services/mapping/` | 5-stage schema mapping engine (`canonical_schema`, `header_normalizer`, `alias_matcher`, `profiler`, `semantic_matcher`, `llm_mapper`, `validator`, `engine`). |
+| `web/src/components/ui/import-stepper.tsx` | 6-step horizontal import & mapping wizard (`Upload -> Preprocessing -> AutoMapping -> Cleanup -> Review -> Submit`). |
 | `api/app/worker.py` | Background worker listening on Redis Streams for ingestion, enrichment, and channel publishing, emitting SSE progress events. |
 | `api/app/services/parser.py` | Streaming/batch parser for CSV (with BOM & duplicate header checks), XLSX, and JSON/NDJSON. |
 | `api/app/services/validation.py` | Canonical field mapping (`KNOWN_CANONICAL_FIELDS`, `FALLBACK_ALIASES`), deterministic row validation (`VALID`, `REVIEW`, `FAILED`), and `attributes` preservation. |

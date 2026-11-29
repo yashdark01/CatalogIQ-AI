@@ -1,0 +1,37 @@
+[
+  {
+    "source_field": "product_name",
+    "expected_target": "title",
+    "ambiguous": false
+  },
+  {
+    "source_field": "manufacturer_name",
+    "expected_target": "brand",
+    "ambiguous": false
+  },
+  {
+    "source_field": "barcode_number",
+    "expected_target": "gtin",
+    "ambiguous": false
+  },
+  {
+    "source_field": "selling_price",
+    "expected_target": "price",
+    "ambiguous": false
+  },
+  {
+    "source_field": "available_qty",
+    "expected_target": "stock_quantity",
+    "ambiguous": false
+  },
+  {
+    "source_field": "item_ref",
+    "expected_target": "supplier_sku",
+    "ambiguous": false
+  },
+  {
+    "source_field": "product_code",
+    "expected_target": "supplier_sku",
+    "ambiguous": true
+  }
+]

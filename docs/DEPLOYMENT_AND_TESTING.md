@@ -46,18 +46,30 @@ The API test suite runs against `catalogue_test` in Postgres alongside Redis and
 # Ensure containers are up
 make up-d
 
-# Run all 73 tests
+# Run all 91 tests
 cd "/Users/yash/CatalogIQ AI/api" && uv run pytest -v
+
+# Run 3-level AI evaluation (Node, Workflow, Application)
+cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.eval_ai --mode offline
+
+# Run 5,000-row chunked import benchmark
+cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.benchmark_import
 ```
 
-### Test Coverage Breakdown
-- `tests/test_api_crud_matrix.py`: 40 test cases covering all 32 endpoints, unauthenticated `401` checks, RBAC `403`, cross-tenant `404`, validation `422`, state-machine `409`, and cascade delete.
-- `tests/test_api.py`: Auth, tenant isolation, operator supplier membership, upload idempotency, and MinIO storage.
-- `tests/test_worker.py`: Worker CSV ingestion, retries, and job CRUD.
-- `tests/test_multisupplier_catalog.py`: Multi-supplier `/inspect`, `/confirm`, `SKIPPED` rows, and `/catalog-items`.
-- `tests/test_parser.py` & `tests/test_validation.py`: CSV/XLSX/JSON parsing, mapping aliases, and deterministic validation.
-- `tests/test_ai_providers.py`, `tests/test_graph.py`, `tests/test_enrich_flow.py`: Provider selection, LangGraph grounding, and enrichment flow.
-- `tests/test_matching.py`, `tests/test_hitl_review.py`, `tests/test_publishing.py`: Exact barcode matching, variant conflict detection, HITL optimistic concurrency, and channel publishing.
+### Test Coverage Breakdown (91 Tests)
+- `tests/test_api_crud_matrix.py`: 40 test cases covering all endpoints, unauthenticated `401` checks, RBAC `403`, cross-tenant `404`, validation `422`, state-machine `409`, and cascade delete.
+- `tests/test_phase1_security_correctness.py`: Fuzzy matching thresholds, AI evidence value grounding, and `supplier_operator` membership scoping.
+- `tests/test_worker_concurrency.py`: Concurrent `Idempotency-Key` race handling, renewable Redis leases, and stale `PROCESSING` recovery.
+- `tests/test_intelligent_mapping.py`: Header normalisation/collisions, GTIN leading-zero profiling, ambiguity & type validation, LLM timeout fallback, schema drift, and mapping API lifecycle.
+- `tests/test_ai_eval.py`: 3-level AI evaluation (Workflow Node Level, Workflow Level, and Application Level end-to-end dedup & HITL routing).
+- `tests/test_phase5_production.py`: Production secret/cookie guards (`ENV=production`), `/metrics` & `X-Request-Id` observability, and marketplace listing validation.
+- `tests/test_api.py`, `tests/test_worker.py`, `tests/test_multisupplier_catalog.py`, `tests/test_parser.py`, `tests/test_validation.py`, `tests/test_ai_providers.py`, `tests/test_graph.py`, `tests/test_enrich_flow.py`, `tests/test_matching.py`, `tests/test_hitl_review.py`, `tests/test_publishing.py`.
+
+### CI/CD Pipeline
+GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) runs on pushes (`main`, `feat/**`) and PRs to `main`:
+- `api-test`: Postgres 16 + Redis 7 services, MinIO container, `compileall`, `uv run pytest -v --ignore=tests/test_ai_eval.py` (LLM evals are excluded from CI and run locally), and `benchmark_import`.
+- `web-check`: `npm install`, `npx tsc --noEmit`, `npm run lint` (configured via `web/.eslintrc.json`), and `npm run build`.
+- `docker-build`: `cp .env.example .env` + `docker compose build`.
 
 ---
 

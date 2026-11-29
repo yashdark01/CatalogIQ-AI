@@ -57,7 +57,7 @@ async def login(
         value=token,
         httponly=True,
         samesite="lax",
-        secure=False,  # set True in production with HTTPS
+        secure=settings.COOKIE_SECURE,
         max_age=settings.JWT_EXPIRE_HOURS * 3600,
     )
     out = UserOut(id=user.id, tenant_id=user.tenant_id, email=user.email, role=user.role)
