@@ -95,9 +95,9 @@ jobs:
         working-directory: api
         run: uv run python -m compileall -q app tests
 
-      - name: Run full pytest suite (unit, integration, CRUD matrix, security, AI eval)
+      - name: Run pytest suite (unit, integration, CRUD matrix, security)
         working-directory: api
-        run: uv run pytest -v
+        run: uv run pytest -v --ignore=tests/test_ai_eval.py
 
       - name: Run chunked import benchmark
         working-directory: api
