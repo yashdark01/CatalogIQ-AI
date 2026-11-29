@@ -1,0 +1,1589 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from sqlalchemy import String, delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.ai.providers import AIConfigError, is_provider_configured, resolve_provider_and_model
+from app.api.deps import get_current_user, require_supplier_access, IMPORT_ALLOWED_ROLES
+from app.core.config import settings
+from app.core.db import get_db
+from app.core.queue import (
+    enqueue_enrichment,
+    enqueue_import,
+    enqueue_publish,
+    import_events_channel,
+    publish_import_event,
+)
+from app.core.redis import get_redis
+from app.core.security import sha256_hex
+from app.core.storage import put_object
+from app.models import (
+    AuditEvent,
+    CanonicalProduct,
+    ChannelListing,
+    EnrichmentRun,
+    ImportJob,
+    ProductMatch,
+    ReviewTask,
+    Supplier,
+    SupplierMappingProfile,
+    SupplierOffer,
+    SupplierProduct,
+    User,
+)
+
+router = APIRouter()
+
+ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".json"}
+ALLOWED_CONTENT_TYPES = {
+    "text/csv",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/json",
+}
+
+
+def _rid(request: Request) -> str:
+    return request.headers.get("X-Request-Id", "")
+
+
+def _envelope(data, request_id: str = ""):
+    return {"data": data, "request_id": request_id}
+
+
+# ── Supplier schemas ──────────────────────────────────────────────────────────
+
+class SupplierCreate(BaseModel):
+    name: str
+
+
+class SupplierOut(BaseModel):
+    id: str
+    tenant_id: str
+    name: str
+    created_at: str
+
+
+def _supplier_out(s: Supplier) -> dict:
+    return {
+        "id": s.id,
+        "tenant_id": s.tenant_id,
+        "external_code": s.external_code,
+        "name": s.name,
+        "created_at": s.created_at.isoformat(),
+    }
+
+
+# ── Supplier routes ───────────────────────────────────────────────────────────
+
+@router.get("/suppliers")
+async def list_suppliers(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    result = await db.execute(
+        select(Supplier).where(Supplier.tenant_id == user.tenant_id)
+    )
+    suppliers = result.scalars().all()
+    return _envelope([_supplier_out(s) for s in suppliers], _rid(request))
+
+
+@router.post("/suppliers", status_code=status.HTTP_201_CREATED)
+async def create_supplier(
+    body: SupplierCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+    supplier = Supplier(tenant_id=user.tenant_id, name=body.name)
+    db.add(supplier)
+    await db.commit()
+    await db.refresh(supplier)
+    return _envelope(_supplier_out(supplier), _rid(request))
+
+
+# ── Import schemas ────────────────────────────────────────────────────────────
+
+def _import_out(job: ImportJob) -> dict:
+    return {
+        "id": job.id,
+        "tenant_id": job.tenant_id,
+        "supplier_id": job.supplier_id,
+        "created_by": job.created_by,
+        "status": job.status,
+        "filename": job.filename,
+        "content_type": job.content_type,
+        "byte_size": job.byte_size,
+        "checksum": job.checksum,
+        "idempotency_key": job.idempotency_key,
+        "mapping_version": job.mapping_version,
+        "total_rows": job.total_rows,
+        "processed_rows": job.processed_rows,
+        "valid_rows": job.valid_rows,
+        "review_rows": job.review_rows,
+        "failed_rows": job.failed_rows,
+        "error_rows": job.error_rows,
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        "error_summary": job.error_summary,
+        "created_at": job.created_at.isoformat(),
+        "updated_at": job.updated_at.isoformat(),
+    }
+
+
+def _mapping_out(m: SupplierMappingProfile) -> dict:
+    return {
+        "id": m.id,
+        "tenant_id": m.tenant_id,
+        "supplier_id": m.supplier_id,
+        "version": m.version,
+        "fields": m.fields,
+        "is_active": m.is_active,
+        "created_at": m.created_at.isoformat(),
+    }
+
+
+def _product_row_out(p: SupplierProduct) -> dict:
+    return {
+        "id": p.id,
+        "import_job_id": p.import_job_id,
+        "source_record_key": p.source_record_key,
+        "supplier_sku": p.supplier_sku,
+        "raw_data": p.raw_data,
+        "normalized_data": p.normalized_data,
+        "status": p.status,
+        "error_code": p.error_code,
+        "error_detail": p.error_detail,
+        "created_at": p.created_at.isoformat(),
+    }
+
+
+class MappingCreate(BaseModel):
+    fields: dict[str, str]
+
+
+class ImportUpdate(BaseModel):
+    filename: str
+
+
+# ── Supplier Mapping routes ───────────────────────────────────────────────────
+
+@router.get("/suppliers/{supplier_id}/mappings")
+async def list_supplier_mappings(
+    supplier_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    await require_supplier_access(supplier_id, user, db)
+    res = await db.execute(
+        select(SupplierMappingProfile)
+        .where(
+            SupplierMappingProfile.tenant_id == user.tenant_id,
+            SupplierMappingProfile.supplier_id == supplier_id,
+        )
+        .order_by(SupplierMappingProfile.version.desc())
+    )
+    return _envelope([_mapping_out(m) for m in res.scalars().all()], _rid(request))
+
+
+@router.post("/suppliers/{supplier_id}/mappings", status_code=status.HTTP_201_CREATED)
+async def create_supplier_mapping(
+    supplier_id: str,
+    body: MappingCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+
+    sup_res = await db.execute(
+        select(Supplier).where(Supplier.id == supplier_id, Supplier.tenant_id == user.tenant_id)
+    )
+    if sup_res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier not found")
+
+    existing_res = await db.execute(
+        select(SupplierMappingProfile)
+        .where(
+            SupplierMappingProfile.tenant_id == user.tenant_id,
+            SupplierMappingProfile.supplier_id == supplier_id,
+        )
+        .order_by(SupplierMappingProfile.version.desc())
+    )
+    existing = existing_res.scalars().all()
+    next_version = (existing[0].version + 1) if existing else 1
+    for prev in existing:
+        prev.is_active = False
+
+    profile = SupplierMappingProfile(
+        tenant_id=user.tenant_id,
+        supplier_id=supplier_id,
+        version=next_version,
+        fields=body.fields,
+        is_active=True,
+    )
+    db.add(profile)
+    await db.commit()
+    await db.refresh(profile)
+    return _envelope(_mapping_out(profile), _rid(request))
+
+
+# ── Import routes ─────────────────────────────────────────────────────────────
+
+@router.post("/imports", status_code=status.HTTP_202_ACCEPTED)
+async def create_import(
+    request: Request,
+    supplier_id: str = Form(...),
+    file: UploadFile = File(...),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    # Role check
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    # Supplier access
+    await require_supplier_access(supplier_id, user, db)
+
+    # Supplier belongs to tenant
+    result = await db.execute(
+        select(Supplier).where(
+            Supplier.id == supplier_id,
+            Supplier.tenant_id == user.tenant_id,
+        )
+    )
+    supplier = result.scalar_one_or_none()
+    if supplier is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier not found")
+
+    # Read file
+    body = await file.read()
+    byte_size = len(body)
+
+    if byte_size == 0:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File is empty")
+    if byte_size > settings.MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File exceeds {settings.MAX_UPLOAD_BYTES} bytes",
+        )
+
+    # Extension check
+    filename = file.filename or "upload"
+    ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Extension '{ext}' not allowed. Use one of {sorted(ALLOWED_EXTENSIONS)}",
+        )
+
+    checksum = sha256_hex(body)
+    idem_key = idempotency_key or str(uuid.uuid4())
+
+    # Idempotency check
+    existing = await db.execute(
+        select(ImportJob).where(
+            ImportJob.tenant_id == user.tenant_id,
+            ImportJob.idempotency_key == idem_key,
+        )
+    )
+    existing_job = existing.scalar_one_or_none()
+    if existing_job is not None:
+        if existing_job.checksum != checksum:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Idempotency key already used with a different file",
+            )
+        return _envelope(_import_out(existing_job), _rid(request))
+
+    # Store in MinIO
+    source_key = f"tenants/{user.tenant_id}/suppliers/{supplier_id}/imports/{idem_key}/source"
+    content_type = file.content_type or "application/octet-stream"
+    await put_object(source_key, body, content_type)
+
+    # Persist job
+    job = ImportJob(
+        tenant_id=user.tenant_id,
+        supplier_id=supplier_id,
+        created_by=user.id,
+        status="QUEUED",
+        source_key=source_key,
+        checksum=checksum,
+        filename=filename,
+        content_type=content_type,
+        byte_size=byte_size,
+        idempotency_key=idem_key,
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+    await enqueue_import(job.id, user.tenant_id)
+    return _envelope(_import_out(job), _rid(request))
+
+
+@router.get("/imports")
+async def list_imports(
+    request: Request,
+    supplier_id: Optional[str] = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    stmt = select(ImportJob).where(ImportJob.tenant_id == user.tenant_id)
+    if supplier_id:
+        stmt = stmt.where(ImportJob.supplier_id == supplier_id)
+    stmt = stmt.order_by(ImportJob.created_at.desc()).limit(50)
+    res = await db.execute(stmt)
+    return _envelope([_import_out(j) for j in res.scalars().all()], _rid(request))
+
+
+@router.get("/imports/{import_id}")
+async def get_import(
+    import_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    result = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    return _envelope(_import_out(job), _rid(request))
+
+
+@router.post("/imports/{import_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+async def retry_import(
+    import_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    result = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+
+    if job.supplier_id:
+        await require_supplier_access(job.supplier_id, user, db)
+    elif user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+    if job.status not in {"FAILED", "PARTIALLY_COMPLETED", "CANCELLED"}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot retry job in status '{job.status}'",
+        )
+
+    redis = await get_redis()
+    await redis.delete(f"cancel:import:{import_id}")
+    job.status = "QUEUED"
+    job.error_summary = None
+    await db.commit()
+    await db.refresh(job)
+    await enqueue_import(job.id, user.tenant_id)
+    return _envelope(_import_out(job), _rid(request))
+
+
+@router.post("/imports/{import_id}/cancel")
+async def cancel_import(
+    import_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    result = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+
+    if job.supplier_id:
+        await require_supplier_access(job.supplier_id, user, db)
+    elif user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+    if job.status not in {"QUEUED", "PROCESSING", "AWAITING_APPROVAL"}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot cancel job in status '{job.status}'",
+        )
+
+    redis = await get_redis()
+    await redis.set(f"cancel:import:{import_id}", "1", ex=3600)
+    job.status = "CANCELLED"
+    job.error_summary = "Cancelled by user."
+    await db.commit()
+    await db.refresh(job)
+    await publish_import_event(
+        import_id,
+        {
+            "step": "CANCELLED",
+            "status": "CANCELLED",
+            "message": "Import cancelled by user.",
+            "total_rows": job.total_rows,
+            "processed_rows": job.processed_rows,
+            "valid_rows": job.valid_rows,
+            "review_rows": job.review_rows,
+            "failed_rows": job.failed_rows,
+            "mapping_version": job.mapping_version,
+        },
+    )
+    return _envelope(_import_out(job), _rid(request))
+
+
+@router.patch("/imports/{import_id}")
+async def update_import(
+    import_id: str,
+    body: ImportUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    result = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+
+    if job.supplier_id:
+        await require_supplier_access(job.supplier_id, user, db)
+    elif user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+    cleaned = body.filename.strip()
+    if not cleaned:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Filename cannot be empty")
+    job.filename = cleaned
+    await db.commit()
+    await db.refresh(job)
+    return _envelope(_import_out(job), _rid(request))
+
+
+@router.delete("/imports/{import_id}")
+async def delete_import(
+    import_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    result = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+
+    if job.supplier_id:
+        await require_supplier_access(job.supplier_id, user, db)
+    elif user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+    if job.status == "PROCESSING":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cancel the running job before deleting it",
+        )
+
+    sp_ids_res = await db.execute(
+        select(SupplierProduct.id).where(
+            SupplierProduct.import_job_id == import_id,
+            SupplierProduct.tenant_id == user.tenant_id,
+        )
+    )
+    sp_ids = list(sp_ids_res.scalars().all())
+    if sp_ids:
+        for model in (ReviewTask, EnrichmentRun, ProductMatch, SupplierOffer):
+            await db.execute(
+                delete(model).where(
+                    model.supplier_product_id.in_(sp_ids),
+                    model.tenant_id == user.tenant_id,
+                )
+            )
+        await db.execute(
+            delete(SupplierProduct).where(
+                SupplierProduct.id.in_(sp_ids),
+                SupplierProduct.tenant_id == user.tenant_id,
+            )
+        )
+    await db.delete(job)
+    await db.commit()
+    return _envelope({"deleted": True, "id": import_id}, _rid(request))
+
+
+@router.get("/imports/{import_id}/rows")
+async def list_import_rows(
+    import_id: str,
+    request: Request,
+    row_status: Optional[str] = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    job_res = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    if job_res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+
+    stmt = select(SupplierProduct).where(
+        SupplierProduct.import_job_id == import_id,
+        SupplierProduct.tenant_id == user.tenant_id,
+    )
+    if row_status:
+        stmt = stmt.where(SupplierProduct.status == row_status.upper())
+    stmt = stmt.order_by(SupplierProduct.created_at.asc()).limit(limit).offset(offset)
+    res = await db.execute(stmt)
+    return _envelope([_product_row_out(p) for p in res.scalars().all()], _rid(request))
+
+
+@router.get("/imports/{import_id}/events")
+async def stream_import_events(
+    import_id: str,
+    watch: Optional[str] = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Server-Sent Events stream of live workflow steps and row counts."""
+    job_res = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = job_res.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+
+    terminal_statuses = {"COMPLETED", "PARTIALLY_COMPLETED", "CANCELLED", "FAILED", "DONE"}
+    terminal_steps = terminal_statuses | {"ENRICHMENT_COMPLETED", "ENRICHMENT_FAILED"}
+    initial_payload = {
+        "import_id": job.id,
+        "step": job.status,
+        "status": job.status,
+        "message": job.error_summary or f"Current status: {job.status}",
+        "total_rows": job.total_rows,
+        "processed_rows": job.processed_rows,
+        "valid_rows": job.valid_rows,
+        "review_rows": job.review_rows,
+        "failed_rows": job.failed_rows,
+        "mapping_version": job.mapping_version,
+        "error_summary": job.error_summary,
+    }
+
+    async def event_generator():
+        yield f"data: {json.dumps(initial_payload)}\n\n"
+        if job.status in terminal_statuses and watch != "enrich":
+            return
+
+        redis = await get_redis()
+        pubsub = redis.pubsub()
+        channel = import_events_channel(import_id)
+        await pubsub.subscribe(channel)
+        try:
+            while True:
+                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=15.0)
+                if msg is None:
+                    yield ": heartbeat\n\n"
+                    continue
+                data_str = msg["data"]
+                yield f"data: {data_str}\n\n"
+                try:
+                    parsed = json.loads(data_str)
+                    step = parsed.get("step")
+                    if watch == "enrich":
+                        if step in {"ENRICHMENT_COMPLETED", "ENRICHMENT_FAILED"}:
+                            return
+                    elif parsed.get("status") in terminal_statuses or step in terminal_steps:
+                        return
+                except json.JSONDecodeError:
+                    pass
+        except asyncio.CancelledError:
+            return
+        finally:
+            await pubsub.unsubscribe(channel)
+            await pubsub.aclose()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ── AI Enrichment, Canonical Products & Review Queue ──────────────────────────
+
+class EnrichRequest(BaseModel):
+    provider: Optional[str] = None
+    model: Optional[str] = None
+
+
+class ReviewDecisionRequest(BaseModel):
+    decision: str  # APPROVED | REJECTED | EDIT_APPROVE | MERGE
+    note: Optional[str] = None
+    expected_version: Optional[int] = None
+    field_overrides: dict = {}
+    target_canonical_id: Optional[str] = None
+
+
+class PublishRequest(BaseModel):
+    channel: str  # amazon_sandbox | shopify_sandbox | flipkart_sandbox
+
+
+@router.post("/imports/{import_id}/enrich", status_code=status.HTTP_202_ACCEPTED)
+async def trigger_enrichment(
+    import_id: str,
+    request: Request,
+    body: EnrichRequest = EnrichRequest(),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    job_res = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = job_res.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+
+    if job.supplier_id:
+        await require_supplier_access(job.supplier_id, user, db)
+    elif user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+    if job.status not in {"COMPLETED", "PARTIALLY_COMPLETED"}:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Import job must finish ingestion before enrichment",
+        )
+
+    try:
+        prov, mod = resolve_provider_and_model(body.provider, body.model)
+    except AIConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+    if not is_provider_configured(prov):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"API key for provider '{prov}' is not configured in .env",
+        )
+
+    await enqueue_enrichment(job.id, user.tenant_id, provider=prov, model=mod)
+    return _envelope(
+        {"import_id": job.id, "provider": prov, "model": mod, "queued": True},
+        _rid(request),
+    )
+
+
+@router.get("/products")
+async def list_products(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    res = await db.execute(
+        select(CanonicalProduct)
+        .where(CanonicalProduct.tenant_id == user.tenant_id)
+        .order_by(CanonicalProduct.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    products = res.scalars().all()
+    items = []
+    for p in products:
+        offers_res = await db.execute(
+            select(SupplierOffer).where(
+                SupplierOffer.canonical_product_id == p.id,
+                SupplierOffer.tenant_id == user.tenant_id,
+            )
+        )
+        offers = offers_res.scalars().all()
+        items.append(
+            {
+                "id": p.id,
+                "canonical_title": p.canonical_title,
+                "brand": p.brand,
+                "model": p.model,
+                "category_path": p.category_path,
+                "attributes": p.attributes,
+                "quality_score": p.quality_score,
+                "status": p.status,
+                "offer_count": len(offers),
+                "offers": [
+                    {
+                        "id": o.id,
+                        "supplier_id": o.supplier_id,
+                        "supplier_sku": o.supplier_sku,
+                        "price": str(o.price) if o.price is not None else None,
+                        "currency": o.currency,
+                    }
+                    for o in offers
+                ],
+                "created_at": p.created_at.isoformat(),
+            }
+        )
+    return _envelope(items, _rid(request))
+
+
+@router.get("/reviews")
+async def list_reviews(
+    request: Request,
+    review_status: str = Query(default="PENDING", alias="status"),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    res = await db.execute(
+        select(ReviewTask)
+        .where(
+            ReviewTask.tenant_id == user.tenant_id,
+            ReviewTask.status == review_status.upper(),
+        )
+        .order_by(ReviewTask.created_at.desc())
+        .limit(100)
+    )
+    tasks = res.scalars().all()
+    out = []
+    for t in tasks:
+        sp = (
+            await db.execute(
+                select(SupplierProduct).where(SupplierProduct.id == t.supplier_product_id)
+            )
+        ).scalar_one_or_none()
+        er = (
+            await db.execute(
+                select(EnrichmentRun)
+                .where(EnrichmentRun.supplier_product_id == t.supplier_product_id)
+                .order_by(EnrichmentRun.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        pm = (
+            await db.execute(
+                select(ProductMatch)
+                .where(ProductMatch.supplier_product_id == t.supplier_product_id)
+                .order_by(ProductMatch.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        cp = None
+        if t.canonical_product_id:
+            cp = (
+                await db.execute(
+                    select(CanonicalProduct).where(CanonicalProduct.id == t.canonical_product_id)
+                )
+            ).scalar_one_or_none()
+
+        out.append(
+            {
+                "id": t.id,
+                "status": t.status,
+                "priority": t.priority,
+                "assigned_to": t.assigned_to,
+                "reason": t.reason,
+                "decision": t.decision,
+                "supplier_product_id": t.supplier_product_id,
+                "supplier_product_version": sp.version if sp else 1,
+                "canonical_product_id": t.canonical_product_id,
+                "canonical_product": (
+                    {
+                        "id": cp.id,
+                        "canonical_title": cp.canonical_title,
+                        "brand": cp.brand,
+                        "model": cp.model,
+                        "category_path": cp.category_path,
+                    }
+                    if cp
+                    else None
+                ),
+                "supplier_sku": sp.supplier_sku if sp else None,
+                "raw_data": sp.raw_data if sp else None,
+                "normalized_data": sp.normalized_data if sp else None,
+                "enrichment": er.output if er else None,
+                "model_name": er.model_name if er else None,
+                "match": (
+                    {
+                        "score": float(pm.score) if pm.score is not None else 0.0,
+                        "decision": pm.decision,
+                        "evidence": pm.evidence,
+                        "canonical_product_id": pm.canonical_product_id,
+                    }
+                    if pm
+                    else None
+                ),
+                "created_at": t.created_at.isoformat(),
+            }
+        )
+    return _envelope(out, _rid(request))
+
+
+@router.post("/reviews/{review_id}/assign")
+async def assign_review(
+    review_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in {"tenant_admin", "catalogue_manager", "reviewer"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    task = (
+        await db.execute(
+            select(ReviewTask).where(
+                ReviewTask.id == review_id,
+                ReviewTask.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review task not found")
+
+    task.assigned_to = user.id
+    db.add(
+        AuditEvent(
+            tenant_id=user.tenant_id,
+            actor_id=user.id,
+            entity_type="review_task",
+            entity_id=task.id,
+            action="ASSIGNED",
+            after_data={"assigned_to": user.id},
+            correlation_id=_rid(request),
+        )
+    )
+    await db.commit()
+    return _envelope({"id": task.id, "assigned_to": task.assigned_to}, _rid(request))
+
+
+@router.post("/reviews/{review_id}/decide")
+async def decide_review(
+    review_id: str,
+    body: ReviewDecisionRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in {"tenant_admin", "catalogue_manager", "reviewer"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    decision = body.decision.upper()
+    if decision not in {"APPROVED", "REJECTED", "EDIT_APPROVE", "MERGE"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Decision must be APPROVED, EDIT_APPROVE, MERGE, or REJECTED",
+        )
+
+    task = (
+        await db.execute(
+            select(ReviewTask).where(
+                ReviewTask.id == review_id,
+                ReviewTask.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review task not found")
+
+    sp = (
+        await db.execute(
+            select(SupplierProduct).where(SupplierProduct.id == task.supplier_product_id)
+        )
+    ).scalar_one_or_none()
+    if sp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier product not found")
+
+    # Optimistic concurrency check
+    if body.expected_version is not None and sp.version != body.expected_version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Stale version {body.expected_version}; current version is {sp.version}. Reload and retry.",
+        )
+
+    before_snapshot: dict = {"status": task.status, "version": sp.version}
+    sp.version += 1
+    now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+    task.status = "REJECTED" if decision == "REJECTED" else "APPROVED"
+    task.decision = decision
+    task.resolved_by = user.id
+    task.resolution_note = body.note
+    task.resolved_at = now
+
+    if decision == "MERGE":
+        target_id = body.target_canonical_id or task.canonical_product_id
+        if not target_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="target_canonical_id is required for MERGE",
+            )
+        target_cp = (
+            await db.execute(
+                select(CanonicalProduct).where(
+                    CanonicalProduct.id == target_id,
+                    CanonicalProduct.tenant_id == user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if target_cp is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target canonical product not found")
+
+        offer = (
+            await db.execute(
+                select(SupplierOffer).where(SupplierOffer.supplier_product_id == sp.id)
+            )
+        ).scalar_one_or_none()
+        if offer is not None:
+            offer.canonical_product_id = target_cp.id
+        target_cp.status = "APPROVED"
+        task.canonical_product_id = target_cp.id
+
+    elif task.canonical_product_id:
+        cp = (
+            await db.execute(
+                select(CanonicalProduct).where(
+                    CanonicalProduct.id == task.canonical_product_id,
+                    CanonicalProduct.tenant_id == user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if cp is not None:
+            before_snapshot["canonical"] = {
+                "canonical_title": cp.canonical_title,
+                "brand": cp.brand,
+                "model": cp.model,
+                "category_path": cp.category_path,
+                "status": cp.status,
+            }
+            if decision == "EDIT_APPROVE" and body.field_overrides:
+                for field_name in ("canonical_title", "brand", "model", "category_path", "description"):
+                    if field_name in body.field_overrides and body.field_overrides[field_name] is not None:
+                        setattr(cp, field_name, str(body.field_overrides[field_name]))
+                cp.version += 1
+            cp.status = "REJECTED" if decision == "REJECTED" else "APPROVED"
+    elif decision in {"APPROVED", "EDIT_APPROVE"}:
+        # No canonical product existed yet (e.g., ambiguous match); create one now
+        norm = sp.normalized_data or {}
+        ov = body.field_overrides or {}
+        cp = CanonicalProduct(
+            tenant_id=user.tenant_id,
+            canonical_title=str(ov.get("canonical_title") or norm.get("title") or sp.supplier_sku or "Untitled"),
+            brand=ov.get("brand") or norm.get("brand"),
+            model=ov.get("model"),
+            category_path=ov.get("category_path"),
+            attributes=dict(norm.get("attributes") or {}),
+            quality_score=80,
+            status="APPROVED",
+        )
+        db.add(cp)
+        await db.flush()
+        task.canonical_product_id = cp.id
+        offer = (
+            await db.execute(
+                select(SupplierOffer).where(SupplierOffer.supplier_product_id == sp.id)
+            )
+        ).scalar_one_or_none()
+        if offer is not None:
+            offer.canonical_product_id = cp.id
+
+    db.add(
+        AuditEvent(
+            tenant_id=user.tenant_id,
+            actor_id=user.id,
+            entity_type="review_task",
+            entity_id=task.id,
+            action=decision,
+            before_data=before_snapshot,
+            after_data={
+                "status": task.status,
+                "decision": decision,
+                "field_overrides": body.field_overrides,
+                "canonical_product_id": task.canonical_product_id,
+                "version": sp.version,
+            },
+            reason=body.note,
+            correlation_id=_rid(request),
+        )
+    )
+    await db.commit()
+    return _envelope(
+        {
+            "id": task.id,
+            "status": task.status,
+            "decision": task.decision,
+            "canonical_product_id": task.canonical_product_id,
+            "version": sp.version,
+        },
+        _rid(request),
+    )
+
+
+@router.get("/audit")
+async def list_audit_events(
+    request: Request,
+    entity_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    stmt = select(AuditEvent).where(AuditEvent.tenant_id == user.tenant_id)
+    if entity_id:
+        stmt = stmt.where(AuditEvent.entity_id == entity_id)
+    stmt = stmt.order_by(AuditEvent.created_at.desc()).limit(limit)
+    events = (await db.execute(stmt)).scalars().all()
+    return _envelope(
+        [
+            {
+                "id": e.id,
+                "actor_id": e.actor_id,
+                "entity_type": e.entity_type,
+                "entity_id": e.entity_id,
+                "action": e.action,
+                "before_data": e.before_data,
+                "after_data": e.after_data,
+                "reason": e.reason,
+                "created_at": e.created_at.isoformat(),
+            }
+            for e in events
+        ],
+        _rid(request),
+    )
+
+
+@router.post("/products/{product_id}/approve")
+async def approve_product(
+    product_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in {"tenant_admin", "catalogue_manager", "reviewer"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    cp = (
+        await db.execute(
+            select(CanonicalProduct).where(
+                CanonicalProduct.id == product_id,
+                CanonicalProduct.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if cp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+
+    prev_status = cp.status
+    cp.status = "APPROVED"
+    db.add(
+        AuditEvent(
+            tenant_id=user.tenant_id,
+            actor_id=user.id,
+            entity_type="canonical_product",
+            entity_id=cp.id,
+            action="APPROVED",
+            before_data={"status": prev_status},
+            after_data={"status": "APPROVED"},
+            correlation_id=_rid(request),
+        )
+    )
+    await db.commit()
+    return _envelope({"id": cp.id, "status": cp.status}, _rid(request))
+
+
+@router.post("/products/{product_id}/publish", status_code=status.HTTP_202_ACCEPTED)
+async def publish_product(
+    product_id: str,
+    body: PublishRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+
+    from app.services.channels import get_adapter
+
+    try:
+        get_adapter(body.channel)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+    cp = (
+        await db.execute(
+            select(CanonicalProduct).where(
+                CanonicalProduct.id == product_id,
+                CanonicalProduct.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if cp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+
+    if cp.status != "APPROVED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Product must be APPROVED before publishing (current status: '{cp.status}')",
+        )
+
+    existing = (
+        await db.execute(
+            select(ChannelListing).where(
+                ChannelListing.tenant_id == user.tenant_id,
+                ChannelListing.canonical_product_id == cp.id,
+                ChannelListing.channel == body.channel,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if existing is None:
+        listing = ChannelListing(
+            tenant_id=user.tenant_id,
+            canonical_product_id=cp.id,
+            channel=body.channel,
+            status="QUEUED",
+        )
+        db.add(listing)
+    else:
+        listing = existing
+        listing.status = "QUEUED"
+        listing.error_message = None
+
+    await db.commit()
+    await db.refresh(listing)
+    await enqueue_publish(listing.id, user.tenant_id)
+    return _envelope(
+        {"listing_id": listing.id, "channel": listing.channel, "status": listing.status},
+        _rid(request),
+    )
+
+
+@router.get("/listings")
+async def list_listings(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    rows = (
+        await db.execute(
+            select(ChannelListing, CanonicalProduct.canonical_title, CanonicalProduct.brand)
+            .join(CanonicalProduct, ChannelListing.canonical_product_id == CanonicalProduct.id)
+            .where(ChannelListing.tenant_id == user.tenant_id)
+            .order_by(ChannelListing.updated_at.desc())
+            .limit(100)
+        )
+    ).all()
+    return _envelope(
+        [
+            {
+                "id": l.id,
+                "canonical_product_id": l.canonical_product_id,
+                "canonical_title": title,
+                "brand": brand,
+                "channel": l.channel,
+                "status": l.status,
+                "external_listing_id": l.external_listing_id,
+                "error_message": l.error_message,
+                "published_at": l.published_at.isoformat() if l.published_at else None,
+                "updated_at": l.updated_at.isoformat(),
+            }
+            for l, title, brand in rows
+        ],
+        _rid(request),
+    )
+
+
+@router.post("/listings/{listing_id}/reconcile")
+async def reconcile_listing(
+    listing_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from app.services.channels import get_adapter
+
+    listing = (
+        await db.execute(
+            select(ChannelListing).where(
+                ChannelListing.id == listing_id,
+                ChannelListing.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if listing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Listing not found")
+    if not listing.external_listing_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Listing has no external_listing_id to reconcile",
+        )
+
+    adapter = get_adapter(listing.channel)
+    remote = await adapter.get_listing_status(listing.external_listing_id)
+    listing.response = remote
+    await db.commit()
+    return _envelope({"id": listing.id, "status": listing.status, "remote": remote}, _rid(request))
+
+
+@router.get("/dashboard")
+async def get_dashboard(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    tid = user.tenant_id
+    imports_total = (
+        await db.execute(select(func.count(ImportJob.id)).where(ImportJob.tenant_id == tid))
+    ).scalar_one()
+    suppliers_total = (
+        await db.execute(select(func.count(Supplier.id)).where(Supplier.tenant_id == tid))
+    ).scalar_one()
+    reviews_pending = (
+        await db.execute(
+            select(func.count(ReviewTask.id)).where(
+                ReviewTask.tenant_id == tid, ReviewTask.status == "PENDING"
+            )
+        )
+    ).scalar_one()
+    products_total = (
+        await db.execute(
+            select(func.count(CanonicalProduct.id)).where(CanonicalProduct.tenant_id == tid)
+        )
+    ).scalar_one()
+    products_approved = (
+        await db.execute(
+            select(func.count(CanonicalProduct.id)).where(
+                CanonicalProduct.tenant_id == tid, CanonicalProduct.status == "APPROVED"
+            )
+        )
+    ).scalar_one()
+    listings_published = (
+        await db.execute(
+            select(func.count(ChannelListing.id)).where(
+                ChannelListing.tenant_id == tid, ChannelListing.status == "PUBLISHED"
+            )
+        )
+    ).scalar_one()
+
+    return _envelope(
+        {
+            "suppliers": suppliers_total,
+            "imports": imports_total,
+            "pending_reviews": reviews_pending,
+            "canonical_products": products_total,
+            "approved_products": products_approved,
+            "published_listings": listings_published,
+        },
+        _rid(request),
+    )
+
+
+# ── Multi-Supplier Catalog Inspect, Confirm & Explorer ────────────────────────
+
+def _extract_supplier_ref(raw_row: dict) -> tuple[str, str]:
+    """Return (supplier_code, supplier_name) from a catalogue row."""
+    code = str(
+        raw_row.get("supplier_id") or raw_row.get("supplier_code") or ""
+    ).strip()
+    name = str(raw_row.get("supplier_name") or code or "").strip()
+    if not code and name:
+        code = name
+    return code, name
+
+
+class SupplierDecisionItem(BaseModel):
+    code: str
+    name: str
+    action: str  # CREATE | SKIP
+
+
+class CatalogConfirmRequest(BaseModel):
+    decisions: list[SupplierDecisionItem] = []
+
+
+@router.post("/inspect")
+async def inspect_multisupplier_catalog(
+    request: Request,
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Inspect a multi-supplier catalogue file and detect missing suppliers."""
+    if user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+
+    from app.services.parser import FileParseError, read_batches
+
+    body = await file.read()
+    byte_size = len(body)
+    if byte_size == 0:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File is empty")
+    if byte_size > settings.MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File exceeds {settings.MAX_UPLOAD_BYTES} bytes",
+        )
+
+    filename = file.filename or "catalog.csv"
+    ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Extension '{ext}' not allowed.",
+        )
+
+    # Parse distinct suppliers in the file
+    counts: dict[str, dict] = {}
+    total_rows = 0
+    try:
+        for batch in read_batches(body, filename, batch_size=500):
+            for _row_num, raw_row in batch:
+                total_rows += 1
+                code, name = _extract_supplier_ref(raw_row)
+                if not code:
+                    continue
+                if code not in counts:
+                    counts[code] = {"code": code, "name": name, "row_count": 0}
+                counts[code]["row_count"] += 1
+    except FileParseError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+    # Match against existing tenant suppliers
+    sup_res = await db.execute(select(Supplier).where(Supplier.tenant_id == user.tenant_id))
+    suppliers = sup_res.scalars().all()
+    by_code = {s.external_code.lower(): s for s in suppliers if s.external_code}
+    by_name = {s.name.strip().lower(): s for s in suppliers}
+
+    existing_suppliers = []
+    missing_suppliers = []
+    decisions_map: dict[str, str] = {}
+
+    for code, info in counts.items():
+        match = by_code.get(code.lower()) or by_name.get(info["name"].lower())
+        if match is not None:
+            decisions_map[code] = match.id
+            existing_suppliers.append(
+                {
+                    "code": code,
+                    "name": info["name"],
+                    "supplier_id": match.id,
+                    "supplier_name": match.name,
+                    "row_count": info["row_count"],
+                }
+            )
+        else:
+            missing_suppliers.append(info)
+
+    checksum = sha256_hex(body)
+    idem_key = str(uuid.uuid4())
+    source_key = f"tenants/{user.tenant_id}/catalog/imports/{idem_key}/source"
+    content_type = file.content_type or "application/octet-stream"
+    await put_object(source_key, body, content_type)
+
+    initial_status = "AWAITING_APPROVAL" if missing_suppliers else "QUEUED"
+    job = ImportJob(
+        tenant_id=user.tenant_id,
+        supplier_id=None,
+        created_by=user.id,
+        status=initial_status,
+        source_key=source_key,
+        checksum=checksum,
+        filename=filename,
+        content_type=content_type,
+        byte_size=byte_size,
+        idempotency_key=idem_key,
+        supplier_decisions=decisions_map,
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+
+    if not missing_suppliers:
+        await enqueue_import(job.id, user.tenant_id)
+
+    return _envelope(
+        {
+            "import_id": job.id,
+            "status": job.status,
+            "total_rows": total_rows,
+            "existing_suppliers": existing_suppliers,
+            "missing_suppliers": missing_suppliers,
+        },
+        _rid(request),
+    )
+
+
+@router.post("/imports/{import_id}/confirm", status_code=status.HTTP_202_ACCEPTED)
+async def confirm_multisupplier_import(
+    import_id: str,
+    body: CatalogConfirmRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Apply user CREATE / SKIP decisions for missing suppliers and enqueue the import."""
+    if user.role not in {"tenant_admin", "catalogue_manager"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
+
+    res = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = res.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    if job.status != "AWAITING_APPROVAL":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Job is in status '{job.status}', not AWAITING_APPROVAL",
+        )
+
+    decisions_map = dict(job.supplier_decisions or {})
+    sup_res = await db.execute(select(Supplier).where(Supplier.tenant_id == user.tenant_id))
+    suppliers = sup_res.scalars().all()
+    by_code = {s.external_code.lower(): s for s in suppliers if s.external_code}
+
+    created_count = 0
+    skipped_count = 0
+    for item in body.decisions:
+        act = item.action.upper()
+        if act == "CREATE":
+            existing = by_code.get(item.code.lower())
+            if existing is None:
+                sup = Supplier(
+                    tenant_id=user.tenant_id,
+                    external_code=item.code,
+                    name=item.name or item.code,
+                )
+                db.add(sup)
+                await db.flush()
+                decisions_map[item.code] = sup.id
+                by_code[item.code.lower()] = sup
+                created_count += 1
+            else:
+                decisions_map[item.code] = existing.id
+        else:
+            decisions_map[item.code] = "SKIP"
+            skipped_count += 1
+
+    job.supplier_decisions = decisions_map
+    job.status = "QUEUED"
+    await db.commit()
+    await db.refresh(job)
+    await enqueue_import(job.id, user.tenant_id)
+
+    return _envelope(
+        {
+            "import_id": job.id,
+            "status": job.status,
+            "created_suppliers": created_count,
+            "skipped_suppliers": skipped_count,
+        },
+        _rid(request),
+    )
+
+
+@router.get("/catalog-items")
+async def list_catalog_items(
+    request: Request,
+    supplier_id: Optional[str] = Query(default=None),
+    row_status: Optional[str] = Query(default=None, alias="status"),
+    q: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Unified multi-supplier catalog view across all ingested supplier products."""
+    stmt = (
+        select(SupplierProduct, Supplier.name, Supplier.external_code)
+        .outerjoin(Supplier, SupplierProduct.supplier_id == Supplier.id)
+        .where(SupplierProduct.tenant_id == user.tenant_id)
+    )
+    if supplier_id:
+        stmt = stmt.where(SupplierProduct.supplier_id == supplier_id)
+    if row_status:
+        stmt = stmt.where(SupplierProduct.status == row_status.upper())
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(
+            SupplierProduct.supplier_sku.ilike(like)
+            | SupplierProduct.raw_data.cast(String).ilike(like)
+        )
+    stmt = stmt.order_by(SupplierProduct.created_at.desc()).limit(limit).offset(offset)
+    rows = (await db.execute(stmt)).all()
+
+    items = []
+    for sp, sup_name, sup_code in rows:
+        norm = sp.normalized_data or {}
+        raw = sp.raw_data or {}
+        items.append(
+            {
+                "id": sp.id,
+                "import_job_id": sp.import_job_id,
+                "supplier_id": sp.supplier_id,
+                "supplier_name": sup_name or raw.get("supplier_name") or "—",
+                "supplier_code": sup_code or raw.get("supplier_id") or "—",
+                "supplier_sku": sp.supplier_sku,
+                "title": norm.get("title") or raw.get("product_title") or raw.get("title") or "—",
+                "brand": norm.get("brand") or raw.get("brand"),
+                "price": norm.get("price") or raw.get("price"),
+                "currency": norm.get("currency") or raw.get("currency"),
+                "status": sp.status,
+                "error_code": sp.error_code,
+                "error_detail": sp.error_detail,
+                "created_at": sp.created_at.isoformat(),
+            }
+        )
+    return _envelope(items, _rid(request))
