@@ -37,3 +37,6 @@ tmp/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local-only legacy docs
+Babaclick_AI_Catalogue_Intelligence_Technical_Documentation.md
