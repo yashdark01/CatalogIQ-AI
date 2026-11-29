@@ -6,11 +6,13 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes import ai, auth, catalog, mappings
+from app.core.db import get_db
 from app.core.storage import ensure_bucket
 
 logging.basicConfig(
@@ -176,30 +178,28 @@ async def health(request: Request):
 
 
 @app.get("/metrics")
-async def metrics(request: Request):
+async def metrics(request: Request, db: AsyncSession = Depends(get_db)):
     """Operational metrics snapshot for monitoring & observability."""
-    from app.core.db import AsyncSessionLocal
     from app.models import ChannelListing, ImportJob, ReviewTask
     import sqlalchemy as sa
 
-    async with AsyncSessionLocal() as db:
-        imports_by_status = dict(
-            (
-                await db.execute(
-                    sa.select(ImportJob.status, sa.func.count(ImportJob.id)).group_by(ImportJob.status)
-                )
-            ).all()
+    imports_by_status = dict(
+        (
+            await db.execute(
+                sa.select(ImportJob.status, sa.func.count(ImportJob.id)).group_by(ImportJob.status)
+            )
+        ).all()
+    )
+    pending_reviews = (
+        await db.execute(
+            sa.select(sa.func.count(ReviewTask.id)).where(ReviewTask.status == "PENDING")
         )
-        pending_reviews = (
-            await db.execute(
-                sa.select(sa.func.count(ReviewTask.id)).where(ReviewTask.status == "PENDING")
-            )
-        ).scalar_one()
-        published_listings = (
-            await db.execute(
-                sa.select(sa.func.count(ChannelListing.id)).where(ChannelListing.status == "PUBLISHED")
-            )
-        ).scalar_one()
+    ).scalar_one()
+    published_listings = (
+        await db.execute(
+            sa.select(sa.func.count(ChannelListing.id)).where(ChannelListing.status == "PUBLISHED")
+        )
+    ).scalar_one()
 
     return {
         "data": {
