@@ -1,0 +1,338 @@
+"""API routes for Intelligent Schema Mapping Engine & 6-step wizard."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import IMPORT_ALLOWED_ROLES, get_current_user, require_supplier_access
+from app.core.db import get_db
+from app.core.storage import get_object_bytes
+from app.models import AuditEvent, ImportJob, ImportMappingRun, SupplierMappingProfile, User
+from app.services.mapping.canonical_schema import CANONICAL_SCHEMA, CANONICAL_SCHEMA_VERSION
+from app.services.mapping.engine import detect_schema_drift, generate_mapping_suggestions
+from app.services.mapping.validator import validate_mapping_suggestions
+
+router = APIRouter()
+
+
+def _rid(request: Request) -> str:
+    return request.headers.get("X-Request-Id", "")
+
+
+def _envelope(data: Any, request_id: str = "") -> dict:
+    return {"data": data, "request_id": request_id}
+
+
+def _run_out(run: ImportMappingRun) -> dict:
+    return {
+        "mapping_run_id": run.id,
+        "supplier_id": run.supplier_id,
+        "import_id": run.import_id,
+        "profile_id": run.profile_id,
+        "status": run.status,
+        "canonical_schema_version": CANONICAL_SCHEMA_VERSION,
+        "profile": run.source_schema,
+        "mappings": run.suggestions,
+        "warnings": run.warnings,
+        "unmapped_fields": [s["source_field"] for s in (run.suggestions or []) if not s.get("target_field")],
+        "canonical_fields": [
+            {"name": k, "type": v.data_type, "required": v.required, "description": v.description}
+            for k, v in CANONICAL_SCHEMA.items()
+        ],
+    }
+
+
+class MappingPatchRequest(BaseModel):
+    mappings: list[dict[str, Any]]
+
+
+class MappingApproveRequest(BaseModel):
+    save_profile: bool = True
+    profile_name: str = "Default Profile"
+
+
+@router.post("/mappings/suggest")
+async def suggest_mappings(
+    request: Request,
+    file: Optional[UploadFile] = File(default=None),
+    supplier_id: Optional[str] = Form(default=None),
+    import_id: Optional[str] = Form(default=None),
+    use_saved_profile: bool = Form(default=True),
+    use_llm: bool = Form(default=False),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+    if supplier_id:
+        await require_supplier_access(supplier_id, user, db)
+
+    data: bytes
+    filename: str
+    if file is not None:
+        data = await file.read()
+        filename = file.filename or "upload.csv"
+    elif import_id:
+        job = (
+            await db.execute(
+                select(ImportJob).where(ImportJob.id == import_id, ImportJob.tenant_id == user.tenant_id)
+            )
+        ).scalar_one_or_none()
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+        if job.supplier_id:
+            await require_supplier_access(job.supplier_id, user, db)
+            supplier_id = supplier_id or job.supplier_id
+        data = await get_object_bytes(job.source_key)
+        filename = job.filename
+    else:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Provide file or import_id")
+
+    if not data:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File is empty")
+
+    saved_profile = None
+    if use_saved_profile and supplier_id:
+        saved_profile = (
+            await db.execute(
+                select(SupplierMappingProfile)
+                .where(
+                    SupplierMappingProfile.tenant_id == user.tenant_id,
+                    SupplierMappingProfile.supplier_id == supplier_id,
+                    SupplierMappingProfile.is_active.is_(True),
+                )
+                .order_by(SupplierMappingProfile.version.desc())
+            )
+        ).scalar_one_or_none()
+
+    result = await generate_mapping_suggestions(
+        data=data,
+        filename=filename,
+        saved_profile_fields=saved_profile.fields if saved_profile else None,
+        saved_source_schema=saved_profile.source_schema if saved_profile else None,
+        use_llm=use_llm,
+    )
+
+    run = ImportMappingRun(
+        tenant_id=user.tenant_id,
+        supplier_id=supplier_id,
+        import_id=import_id,
+        profile_id=saved_profile.id if saved_profile else None,
+        source_schema=result["profile"],
+        suggestions=result["mappings"],
+        warnings=result["warnings"],
+        status=result["status"],
+    )
+    db.add(run)
+    await db.commit()
+    await db.refresh(run)
+    out = _run_out(run)
+    out["schema_drift"] = result["schema_drift"]
+    return _envelope(out, _rid(request))
+
+
+@router.get("/mappings/{mapping_run_id}")
+async def get_mapping_run(
+    mapping_run_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    run = (
+        await db.execute(
+            select(ImportMappingRun).where(
+                ImportMappingRun.id == mapping_run_id,
+                ImportMappingRun.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping run not found")
+    if run.supplier_id and user.role == "supplier_operator":
+        await require_supplier_access(run.supplier_id, user, db)
+    return _envelope(_run_out(run), _rid(request))
+
+
+@router.patch("/mappings/{mapping_run_id}")
+async def update_mapping_run(
+    mapping_run_id: str,
+    body: MappingPatchRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+    run = (
+        await db.execute(
+            select(ImportMappingRun).where(
+                ImportMappingRun.id == mapping_run_id,
+                ImportMappingRun.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping run not found")
+    if run.supplier_id:
+        await require_supplier_access(run.supplier_id, user, db)
+
+    cols = (run.source_schema or {}).get("columns", [])
+    collisions = (run.source_schema or {}).get("collisions", [])
+    updated, warnings, next_status = validate_mapping_suggestions(body.mappings, cols, collisions)
+    run.suggestions = updated
+    run.warnings = warnings
+    run.status = next_status
+    await db.commit()
+    await db.refresh(run)
+    return _envelope(_run_out(run), _rid(request))
+
+
+@router.post("/mappings/{mapping_run_id}/approve")
+async def approve_mapping_run(
+    mapping_run_id: str,
+    body: MappingApproveRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+    run = (
+        await db.execute(
+            select(ImportMappingRun).where(
+                ImportMappingRun.id == mapping_run_id,
+                ImportMappingRun.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping run not found")
+    if run.supplier_id:
+        await require_supplier_access(run.supplier_id, user, db)
+
+    cols = (run.source_schema or {}).get("columns", [])
+    collisions = (run.source_schema or {}).get("collisions", [])
+    updated, warnings, val_status = validate_mapping_suggestions(run.suggestions, cols, collisions)
+    if val_status == "blocked":
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="; ".join(warnings))
+
+    fields_map: dict[str, str] = {}
+    for s in updated:
+        if s.get("target_field") and s.get("status") != "rejected":
+            s["status"] = "approved"
+            fields_map[s["target_field"]] = s["source_field"]
+
+    run.suggestions = updated
+    run.warnings = warnings
+    run.status = "approved"
+    run.reviewed_by = user.id
+    run.reviewed_at = datetime.now(timezone.utc)
+
+    saved_profile_id = run.profile_id
+    if body.save_profile and run.supplier_id:
+        existing = (
+            await db.execute(
+                select(SupplierMappingProfile)
+                .where(
+                    SupplierMappingProfile.tenant_id == user.tenant_id,
+                    SupplierMappingProfile.supplier_id == run.supplier_id,
+                )
+                .order_by(SupplierMappingProfile.version.desc())
+            )
+        ).scalars().all()
+        next_ver = (existing[0].version + 1) if existing else 1
+        for prev in existing:
+            prev.is_active = False
+        profile = SupplierMappingProfile(
+            tenant_id=user.tenant_id,
+            supplier_id=run.supplier_id,
+            version=next_ver,
+            profile_name=body.profile_name,
+            source_schema=run.source_schema,
+            source_schema_fingerprint=(run.source_schema or {}).get("source_schema_fingerprint", ""),
+            fields=fields_map,
+            canonical_schema_version=CANONICAL_SCHEMA_VERSION,
+            status="approved",
+            is_active=True,
+        )
+        db.add(profile)
+        await db.flush()
+        saved_profile_id = profile.id
+        run.profile_id = saved_profile_id
+
+    db.add(
+        AuditEvent(
+            tenant_id=user.tenant_id,
+            actor_id=user.id,
+            entity_type="import_mapping_run",
+            entity_id=run.id,
+            action="APPROVED",
+            after_data={"fields": fields_map, "profile_id": saved_profile_id},
+            correlation_id=_rid(request),
+        )
+    )
+    await db.commit()
+    out = _run_out(run)
+    out["fields"] = fields_map
+    return _envelope(out, _rid(request))
+
+
+@router.post("/mappings/{mapping_run_id}/reject")
+async def reject_mapping_run(
+    mapping_run_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in IMPORT_ALLOWED_ROLES:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+    run = (
+        await db.execute(
+            select(ImportMappingRun).where(
+                ImportMappingRun.id == mapping_run_id,
+                ImportMappingRun.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping run not found")
+    run.status = "rejected"
+    run.reviewed_by = user.id
+    run.reviewed_at = datetime.now(timezone.utc)
+    await db.commit()
+    return _envelope(_run_out(run), _rid(request))
+
+
+@router.post("/suppliers/{supplier_id}/mapping-profiles/{profile_id}/validate")
+async def validate_saved_profile_against_file(
+    supplier_id: str,
+    profile_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    await require_supplier_access(supplier_id, user, db)
+    profile = (
+        await db.execute(
+            select(SupplierMappingProfile).where(
+                SupplierMappingProfile.id == profile_id,
+                SupplierMappingProfile.supplier_id == supplier_id,
+                SupplierMappingProfile.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if profile is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping profile not found")
+
+    from app.services.mapping.profiler import profile_file_bytes
+
+    data = await file.read()
+    inc_profile = profile_file_bytes(data, file.filename or "upload.csv")
+    drift = detect_schema_drift(profile.source_schema, inc_profile["columns"])
+    return _envelope({"profile_id": profile.id, "schema_drift": drift}, _rid(request))

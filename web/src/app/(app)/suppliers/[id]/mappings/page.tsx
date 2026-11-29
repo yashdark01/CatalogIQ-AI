@@ -39,7 +39,7 @@ const CANONICAL_FIELDS: CanonicalFieldMeta[] = [
     label: "Title *",
     placeholder: "Default: title (e.g. Item Name)",
     defaultColumn: "title",
-    aliases: ["product_title", "item_name", "name"],
+    aliases: ["product_title", "product_name", "item_name", "name"],
     required: true,
     info: "Required. Product name used for fuzzy matching, AI classification/enrichment, and channel listings.",
   },

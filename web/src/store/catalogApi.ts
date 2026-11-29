@@ -433,6 +433,31 @@ export const catalogApi = createApi({
       },
       providesTags: ["ImportJob"],
     }),
+    suggestMappings: builder.mutation<any, FormData>({
+      query: (formData) => ({
+        url: "/mappings/suggest",
+        method: "POST",
+        body: formData,
+      }),
+    }),
+    updateMappingRun: builder.mutation<any, { id: string; mappings: any[] }>({
+      query: ({ id, mappings }) => ({
+        url: `/mappings/${id}`,
+        method: "PATCH",
+        body: { mappings },
+      }),
+    }),
+    approveMappingRun: builder.mutation<
+      any,
+      { id: string; save_profile: boolean; profile_name: string }
+    >({
+      query: ({ id, ...body }) => ({
+        url: `/mappings/${id}/approve`,
+        method: "POST",
+        body,
+      }),
+      invalidatesTags: ["Supplier", "Audit"],
+    }),
   }),
 });
 
@@ -467,4 +492,7 @@ export const {
   useInspectCatalogMutation,
   useConfirmCatalogImportMutation,
   useGetCatalogItemsQuery,
+  useSuggestMappingsMutation,
+  useUpdateMappingRunMutation,
+  useApproveMappingRunMutation,
 } = catalogApi;

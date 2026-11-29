@@ -22,6 +22,7 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 | :--- | :--- |
 | [Product Requirements Document (PRD)](docs/PRD.md) | Product vision, RBAC roles, functional & non-functional requirements, production roadmap |
 | [Technical Architecture](docs/ARCHITECTURE.md) | 6-service topology, repository layout, data flow, and engineering patterns |
+| [Intelligent Schema Mapping Engine](docs/INTELLIGENT_SCHEMA_MAPPING_DESIGN.md) | Hybrid rules + semantic + LLM schema mapping & 6-step wizard specification |
 | [System, User Flow, Sequence & Workflow Diagrams](docs/DIAGRAMS.md) | Mermaid diagrams with detailed theory & explanations |
 | [API Reference](docs/API_REFERENCE.md) | Complete specification of all 32 endpoints, payloads, and error codes |
 | [Setup, Testing & Production Readiness](docs/DEPLOYMENT_AND_TESTING.md) | Testing breakdown (73 pytest cases) and production hardening checklist |

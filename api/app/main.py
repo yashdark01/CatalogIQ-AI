@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
-from app.api.routes import ai, auth, catalog
+from app.api.routes import ai, auth, catalog, mappings
 from app.core.storage import ensure_bucket
 
 logging.basicConfig(
@@ -130,6 +130,7 @@ async def generic_exception_handler(request: Request, exc: Exception):
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["auth"])
 app.include_router(catalog.router, prefix="/api/v1/catalog", tags=["catalog"])
 app.include_router(ai.router, prefix="/api/v1/ai", tags=["ai"])
+app.include_router(mappings.router, prefix="/api/v1", tags=["mappings"])
 
 
 @app.get("/health")
