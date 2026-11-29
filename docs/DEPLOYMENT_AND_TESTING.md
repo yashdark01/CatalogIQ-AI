@@ -66,7 +66,10 @@ cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.benchmark_impo
 - `tests/test_api.py`, `tests/test_worker.py`, `tests/test_multisupplier_catalog.py`, `tests/test_parser.py`, `tests/test_validation.py`, `tests/test_ai_providers.py`, `tests/test_graph.py`, `tests/test_enrich_flow.py`, `tests/test_matching.py`, `tests/test_hitl_review.py`, `tests/test_publishing.py`.
 
 ### CI/CD Pipeline
-GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) runs `api-test` (Postgres, Redis, MinIO, `compileall`, 91 `pytest` tests, benchmark), `web-check` (`tsc --noEmit`, `eslint`, `next build`), and `docker-build` on every push/PR to `main`.
+GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) runs on pushes (`main`, `feat/**`) and PRs to `main`:
+- `api-test`: Postgres 16 + Redis 7 services, MinIO container, `compileall`, `uv run pytest -v --ignore=tests/test_ai_eval.py` (LLM evals are excluded from CI and run locally), and `benchmark_import`.
+- `web-check`: `npm install`, `npx tsc --noEmit`, `npm run lint` (configured via `web/.eslintrc.json`), and `npm run build`.
+- `docker-build`: `cp .env.example .env` + `docker compose build`.
 
 ---
 
