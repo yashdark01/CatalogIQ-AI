@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from typing import Any, TypedDict
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -42,6 +44,7 @@ class EnrichmentState(TypedDict, total=False):
     raw_data: dict[str, Any]
     normalized_data: dict[str, Any]
     evidence_keys: set[str]
+    source_text_map: dict[str, str]
     evidence_text: str
     llm_output: dict[str, Any]
     validated_output: dict[str, Any]
@@ -98,8 +101,22 @@ def build_enrichment_graph(llm: BaseChatModel):
         keys |= {f"attributes.{k}" for k in raw.keys()}
 
         payload = {"normalized_data": norm, "raw_data": raw}
+        full_text = json.dumps(payload, ensure_ascii=False, default=str).lower()
+        source_text_map: dict[str, str] = {"attributes": full_text}
+        for k, v in raw.items():
+            s = str(v or "").lower()
+            source_text_map[k] = s
+            source_text_map[f"raw_data.{k}"] = s
+            source_text_map[f"attributes.{k}"] = s
+        for k, v in norm.items():
+            s = str(v or "").lower()
+            prev = source_text_map.get(k, "")
+            source_text_map[k] = f"{prev} {s}".strip()
+            source_text_map[f"normalized_data.{k}"] = s
+
         return {
             "evidence_keys": keys,
+            "source_text_map": source_text_map,
             "evidence_text": json.dumps(payload, ensure_ascii=False, default=str),
         }
 
@@ -121,8 +138,24 @@ def build_enrichment_graph(llm: BaseChatModel):
     def validate_output(state: EnrichmentState) -> EnrichmentState:
         raw_out = dict(state.get("llm_output") or {})
         allowed_keys = state.get("evidence_keys") or set()
+        source_map = state.get("source_text_map") or {}
         unsupported = False
         warnings = list(raw_out.get("warnings") or [])
+
+        def _is_grounded(value: Any, src: str) -> bool:
+            val_str = str(value).strip().lower()
+            if not val_str:
+                return False
+            haystack = source_map.get(src, "")
+            if not haystack:
+                return False
+            if val_str in haystack:
+                return True
+            val_tokens = re.findall(r"[a-z0-9]+", val_str)
+            if not val_tokens:
+                return False
+            hay_tokens = set(re.findall(r"[a-z0-9]+", haystack))
+            return all(tok in hay_tokens for tok in val_tokens)
 
         def _check_field(field: dict[str, Any] | None, name: str) -> dict[str, Any] | None:
             nonlocal unsupported
@@ -132,6 +165,12 @@ def build_enrichment_graph(llm: BaseChatModel):
             if src not in allowed_keys:
                 unsupported = True
                 warnings.append(f"Dropped unsupported claim for '{name}' (unknown source '{src}').")
+                return None
+            if not _is_grounded(field.get("value"), src):
+                unsupported = True
+                warnings.append(
+                    f"Dropped ungrounded claim for '{name}' (value '{field.get('value')}' not found in '{src}')."
+                )
                 return None
             return field
 
@@ -186,6 +225,7 @@ async def run_enrichment(
     llm: BaseChatModel | None = None,
 ) -> dict[str, Any]:
     """Run the LangGraph enrichment pipeline using the chosen (or default Groq) model."""
+    t0 = time.perf_counter()
     chat_model = llm or get_chat_model(provider=provider, model=model)
     graph = build_enrichment_graph(chat_model)
     final_state = await graph.ainvoke(
@@ -194,9 +234,11 @@ async def run_enrichment(
             "normalized_data": normalized_data,
         }
     )
+    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
     return {
         "validated_output": final_state.get("validated_output") or {},
         "has_unsupported_ai_claim": bool(final_state.get("has_unsupported_ai_claim")),
         "quality_score": int(final_state.get("quality_score") or 0),
         "route_decision": final_state.get("route_decision") or "NEEDS_REVIEW",
+        "latency_ms": latency_ms,
     }

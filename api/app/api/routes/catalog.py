@@ -10,10 +10,16 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import String, delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.providers import AIConfigError, is_provider_configured, resolve_provider_and_model
-from app.api.deps import get_current_user, require_supplier_access, IMPORT_ALLOWED_ROLES
+from app.api.deps import (
+    get_accessible_supplier_ids,
+    get_current_user,
+    require_supplier_access,
+    IMPORT_ALLOWED_ROLES,
+)
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.queue import (
@@ -90,9 +96,11 @@ async def list_suppliers(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    result = await db.execute(
-        select(Supplier).where(Supplier.tenant_id == user.tenant_id)
-    )
+    stmt = select(Supplier).where(Supplier.tenant_id == user.tenant_id)
+    allowed_ids = await get_accessible_supplier_ids(user, db)
+    if allowed_ids is not None:
+        stmt = stmt.where(Supplier.id.in_(allowed_ids))
+    result = await db.execute(stmt)
     suppliers = result.scalars().all()
     return _envelope([_supplier_out(s) for s in suppliers], _rid(request))
 
@@ -328,8 +336,27 @@ async def create_import(
         byte_size=byte_size,
         idempotency_key=idem_key,
     )
+    tenant_id = user.tenant_id
     db.add(job)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        winner_res = await db.execute(
+            select(ImportJob).where(
+                ImportJob.tenant_id == tenant_id,
+                ImportJob.idempotency_key == idem_key,
+            )
+        )
+        winner = winner_res.scalar_one_or_none()
+        if winner is None:
+            raise
+        if winner.checksum != checksum:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Idempotency key already used with a different file",
+            )
+        return _envelope(_import_out(winner), _rid(request))
     await db.refresh(job)
     await enqueue_import(job.id, user.tenant_id)
     return _envelope(_import_out(job), _rid(request))
@@ -343,7 +370,12 @@ async def list_imports(
     user: User = Depends(get_current_user),
 ):
     stmt = select(ImportJob).where(ImportJob.tenant_id == user.tenant_id)
+    allowed_ids = await get_accessible_supplier_ids(user, db)
+    if allowed_ids is not None:
+        stmt = stmt.where(ImportJob.supplier_id.in_(allowed_ids))
     if supplier_id:
+        if user.role == "supplier_operator":
+            await require_supplier_access(supplier_id, user, db)
         stmt = stmt.where(ImportJob.supplier_id == supplier_id)
     stmt = stmt.order_by(ImportJob.created_at.desc()).limit(50)
     res = await db.execute(stmt)
@@ -366,6 +398,10 @@ async def get_import(
     job = result.scalar_one_or_none()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    if user.role == "supplier_operator":
+        if not job.supplier_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No access to this supplier")
+        await require_supplier_access(job.supplier_id, user, db)
     return _envelope(_import_out(job), _rid(request))
 
 
@@ -568,8 +604,13 @@ async def list_import_rows(
             ImportJob.tenant_id == user.tenant_id,
         )
     )
-    if job_res.scalar_one_or_none() is None:
+    job = job_res.scalar_one_or_none()
+    if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    if user.role == "supplier_operator":
+        if not job.supplier_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No access to this supplier")
+        await require_supplier_access(job.supplier_id, user, db)
 
     stmt = select(SupplierProduct).where(
         SupplierProduct.import_job_id == import_id,
@@ -599,6 +640,10 @@ async def stream_import_events(
     job = job_res.scalar_one_or_none()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    if user.role == "supplier_operator":
+        if not job.supplier_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No access to this supplier")
+        await require_supplier_access(job.supplier_id, user, db)
 
     terminal_statuses = {"COMPLETED", "PARTIALLY_COMPLETED", "CANCELLED", "FAILED", "DONE"}
     terminal_steps = terminal_statuses | {"ENRICHMENT_COMPLETED", "ENRICHMENT_FAILED"}
@@ -699,6 +744,10 @@ async def trigger_enrichment(
     job = job_res.scalar_one_or_none()
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    if user.role == "supplier_operator":
+        if not job.supplier_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No access to this supplier")
+        await require_supplier_access(job.supplier_id, user, db)
 
     if job.supplier_id:
         await require_supplier_access(job.supplier_id, user, db)
@@ -1551,7 +1600,12 @@ async def list_catalog_items(
         .outerjoin(Supplier, SupplierProduct.supplier_id == Supplier.id)
         .where(SupplierProduct.tenant_id == user.tenant_id)
     )
+    allowed_ids = await get_accessible_supplier_ids(user, db)
+    if allowed_ids is not None:
+        stmt = stmt.where(SupplierProduct.supplier_id.in_(allowed_ids))
     if supplier_id:
+        if user.role == "supplier_operator":
+            await require_supplier_access(supplier_id, user, db)
         stmt = stmt.where(SupplierProduct.supplier_id == supplier_id)
     if row_status:
         stmt = stmt.where(SupplierProduct.status == row_status.upper())

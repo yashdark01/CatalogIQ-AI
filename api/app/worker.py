@@ -43,7 +43,49 @@ logger = logging.getLogger("catalogiq.worker")
 
 MAX_RETRIES = 3
 BATCH_SIZE = 500
-LEASE_TTL_SECONDS = 300
+LEASE_TTL_SECONDS = 180
+LEASE_RENEW_INTERVAL_SECONDS = 60
+
+_LUA_RENEW_LEASE = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("expire", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+"""
+
+_LUA_RELEASE_LEASE = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+end
+return 0
+"""
+
+
+async def _renew_lease_loop(redis, lease_key: str, lease_token: str, interval: float = LEASE_RENEW_INTERVAL_SECONDS) -> None:
+    """Periodically extend Redis lease TTL while this worker owns the token."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await redis.eval(_LUA_RENEW_LEASE, 1, lease_key, lease_token, str(LEASE_TTL_SECONDS))
+        except Exception:
+            logger.warning("Failed to renew lease %s", lease_key)
+
+
+async def recover_stale_jobs(session_factory: async_sessionmaker | None = None) -> int:
+    """Reset PROCESSING jobs whose Redis lease no longer exists back to QUEUED."""
+    Session = session_factory or AsyncSessionLocal
+    redis = await get_redis()
+    recovered = 0
+    async with Session() as db:
+        res = await db.execute(select(ImportJob).where(ImportJob.status == "PROCESSING"))
+        for job in res.scalars().all():
+            if not await redis.exists(f"lock:import:{job.id}"):
+                job.status = "QUEUED"
+                job.error_summary = "Recovered from stale worker lease; re-queued."
+                await db.commit()
+                await enqueue_import(job.id, job.tenant_id)
+                recovered += 1
+    return recovered
 
 
 class RetryableError(Exception):
@@ -79,12 +121,14 @@ async def process_import(
     Session = session_factory or AsyncSessionLocal
     redis = await get_redis()
     lease_key = f"lock:import:{import_id}"
+    lease_token = str(uuid.uuid4())
 
-    acquired = await redis.set(lease_key, "1", nx=True, ex=LEASE_TTL_SECONDS)
+    acquired = await redis.set(lease_key, lease_token, nx=True, ex=LEASE_TTL_SECONDS)
     if not acquired:
         logger.info("Lease already held for import %s; skipping.", import_id)
         return
 
+    renew_task = asyncio.create_task(_renew_lease_loop(redis, lease_key, lease_token))
     try:
         async with Session() as db:
             res = await db.execute(select(ImportJob).where(ImportJob.id == import_id))
@@ -336,7 +380,12 @@ async def process_import(
                     ),
                 )
     finally:
-        await redis.delete(lease_key)
+        renew_task.cancel()
+        try:
+            await renew_task
+        except asyncio.CancelledError:
+            pass
+        await redis.eval(_LUA_RELEASE_LEASE, 1, lease_key, lease_token)
 
 
 async def process_publish(
@@ -438,6 +487,9 @@ async def run_worker() -> None:
     consumer_name = f"worker-{uuid.uuid4().hex[:8]}"
     await ensure_consumer_group()
     redis = await get_redis()
+    recovered = await recover_stale_jobs()
+    if recovered:
+        logger.info("Recovered %d stale PROCESSING import job(s).", recovered)
     logger.info("Worker %s listening on stream '%s'…", consumer_name, STREAM_KEY)
 
     while True:

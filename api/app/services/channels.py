@@ -22,6 +22,16 @@ class MarketplaceAdapter(Protocol):
 class _BaseSandboxAdapter:
     channel: str
 
+    def _validate_common_fields(self, product: dict[str, Any]) -> list[str]:
+        errors: list[str] = []
+        price = product.get("price")
+        if price is None or float(price) <= 0:
+            errors.append("Listing price must be greater than 0.")
+        currency = str(product.get("currency") or "").strip().upper()
+        if currency and (len(currency) != 3 or not currency.isalpha()):
+            errors.append(f"Invalid ISO currency code '{currency}'.")
+        return errors
+
     def _base_payload(self, product: dict[str, Any]) -> dict[str, Any]:
         return {
             "channel": self.channel,
@@ -68,6 +78,7 @@ class AmazonSandboxAdapter(_BaseSandboxAdapter):
             errors.append("Amazon requires a brand.")
         if not product.get("barcode"):
             errors.append("Amazon requires a GTIN/UPC/EAN barcode.")
+        errors.extend(self._validate_common_fields(product))
         price = product.get("price")
         if price is None or float(price) <= 0:
             errors.append("Amazon requires price > 0.")
@@ -86,6 +97,7 @@ class ShopifySandboxAdapter(_BaseSandboxAdapter):
         price = product.get("price")
         if price is None or float(price) <= 0:
             errors.append("Shopify requires price > 0.")
+        errors.extend(self._validate_common_fields(product))
         return errors
 
 

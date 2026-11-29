@@ -172,3 +172,39 @@ async def health(request: Request):
         status_code=200 if all_ok else 503,
         content={"data": checks, "request_id": request_id},
     )
+
+
+@app.get("/metrics")
+async def metrics(request: Request):
+    """Operational metrics snapshot for monitoring & observability."""
+    from app.core.db import AsyncSessionLocal
+    from app.models import ChannelListing, ImportJob, ReviewTask
+    import sqlalchemy as sa
+
+    async with AsyncSessionLocal() as db:
+        imports_by_status = dict(
+            (
+                await db.execute(
+                    sa.select(ImportJob.status, sa.func.count(ImportJob.id)).group_by(ImportJob.status)
+                )
+            ).all()
+        )
+        pending_reviews = (
+            await db.execute(
+                sa.select(sa.func.count(ReviewTask.id)).where(ReviewTask.status == "PENDING")
+            )
+        ).scalar_one()
+        published_listings = (
+            await db.execute(
+                sa.select(sa.func.count(ChannelListing.id)).where(ChannelListing.status == "PUBLISHED")
+            )
+        ).scalar_one()
+
+    return {
+        "data": {
+            "imports_by_status": imports_by_status,
+            "pending_reviews": int(pending_reviews),
+            "published_listings": int(published_listings),
+        },
+        "request_id": request.headers.get("X-Request-Id", ""),
+    }

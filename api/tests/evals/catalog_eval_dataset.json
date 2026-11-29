@@ -1,0 +1,47 @@
+[
+  {
+    "id": "eval-1",
+    "normalized_data": {
+      "title": "Anker 735 Nano II 65W Charger",
+      "brand": "Anker",
+      "description": "Compact 65W GaN USB-C fast charger model A2667 in Black"
+    },
+    "raw_data": { "ports": "3 ports" },
+    "expected": {
+      "brand": "Anker",
+      "model_number": "A2667",
+      "attributes": { "wattage": "65W", "ports": "3 ports" },
+      "expect_unsupported": false
+    }
+  },
+  {
+    "id": "eval-2",
+    "normalized_data": {
+      "title": "Logitech MX Master 3S Wireless Mouse",
+      "brand": "Logitech",
+      "description": "8000 DPI sensor ergonomic mouse Graphite"
+    },
+    "raw_data": {},
+    "expected": {
+      "brand": "Logitech",
+      "model_number": null,
+      "attributes": { "dpi": "8000 DPI", "color": "Graphite" },
+      "expect_unsupported": true
+    }
+  },
+  {
+    "id": "eval-3",
+    "normalized_data": {
+      "title": "Sony WH-1000XM5 Noise Canceling Headphones",
+      "brand": "Sony",
+      "description": "Over-ear headphones WH-1000XM5 with 30 hour battery life"
+    },
+    "raw_data": {},
+    "expected": {
+      "brand": "Sony",
+      "model_number": "WH-1000XM5",
+      "attributes": { "battery_life": "30 hour" },
+      "expect_unsupported": false
+    }
+  }
+]
