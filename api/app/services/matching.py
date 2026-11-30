@@ -5,7 +5,7 @@ import re
 from difflib import SequenceMatcher
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import CanonicalProduct, ProductIdentifier
@@ -108,30 +108,57 @@ async def match_supplier_product(
                     )
                 return (cand.id, 1.0, "AUTO_MATCH", ["Exact barcode identifier match"])
 
-    # Stage B: Pre-filtered candidate retrieval within tenant (brand, model, or top title tokens)
+    # Stage B: Ranked multi-signal candidate retrieval within tenant
+    CANDIDATE_LIMIT = 250
     title_toks = _tokens(title)
-    top_toks = sorted((t for t in title_toks if len(t) >= 3), key=len, reverse=True)[:3]
+    top_toks = sorted((t for t in title_toks if len(t) >= 3), key=len, reverse=True)[:6]
     filters = []
+    score_terms = []
     if brand and brand.strip():
-        filters.append(CanonicalProduct.brand.ilike(brand.strip()))
+        cond = CanonicalProduct.brand.ilike(brand.strip())
+        filters.append(cond)
+        score_terms.append(case((cond, 5), else_=0))
     if model_number and model_number.strip():
-        filters.append(CanonicalProduct.model.ilike(model_number.strip()))
+        cond = CanonicalProduct.model.ilike(model_number.strip())
+        filters.append(cond)
+        score_terms.append(case((cond, 10), else_=0))
     for tok in top_toks:
-        filters.append(CanonicalProduct.canonical_title.ilike(f"%{tok}%"))
+        cond = CanonicalProduct.canonical_title.ilike(f"%{tok}%")
+        filters.append(cond)
+        score_terms.append(case((cond, 2), else_=0))
 
     cands = []
     if filters:
+        relevance = sum(score_terms[1:], score_terms[0]) if len(score_terms) > 1 else score_terms[0]
         stmt = (
             select(CanonicalProduct)
             .where(CanonicalProduct.tenant_id == tenant_id, or_(*filters))
-            .limit(100)
+            .order_by(relevance.desc(), CanonicalProduct.updated_at.desc())
+            .limit(CANDIDATE_LIMIT)
         )
         cands = (await db.execute(stmt)).scalars().all()
     if not cands:
-        stmt = select(CanonicalProduct).where(CanonicalProduct.tenant_id == tenant_id).limit(100)
+        # Fallback for short/non-standard titles when primary filters had no hits
+        broad_toks = sorted((t for t in title_toks if len(t) >= 2), key=len, reverse=True)[:4]
+        if broad_toks:
+            broad_filters = [CanonicalProduct.canonical_title.ilike(f"%{tok}%") for tok in broad_toks]
+            stmt = (
+                select(CanonicalProduct)
+                .where(CanonicalProduct.tenant_id == tenant_id, or_(*broad_filters))
+                .order_by(CanonicalProduct.updated_at.desc())
+                .limit(CANDIDATE_LIMIT)
+            )
+            cands = (await db.execute(stmt)).scalars().all()
+    if not cands and not filters:
+        stmt = (
+            select(CanonicalProduct)
+            .where(CanonicalProduct.tenant_id == tenant_id)
+            .order_by(CanonicalProduct.updated_at.desc())
+            .limit(CANDIDATE_LIMIT)
+        )
         cands = (await db.execute(stmt)).scalars().all()
     if not cands:
-        return (None, 0.0, "NEW_PRODUCT", ["No existing canonical products in tenant"])
+        return (None, 0.0, "NEW_PRODUCT", ["No matching canonical candidates in tenant"])
 
     best_cand: CanonicalProduct | None = None
     best_score = 0.0

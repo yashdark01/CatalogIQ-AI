@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any
+from typing import Any, BinaryIO
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from app.services.mapping.alias_matcher import match_header_by_alias
 from app.services.mapping.canonical_schema import CANONICAL_SCHEMA_VERSION
 from app.services.mapping.llm_mapper import suggest_mappings_with_llm
-from app.services.mapping.profiler import profile_file_bytes
+from app.services.mapping.profiler import profile_file_bytes, profile_file_stream
 from app.services.mapping.semantic_matcher import match_column_semantically
 from app.services.mapping.validator import validate_mapping_suggestions
 
@@ -46,15 +46,18 @@ def detect_schema_drift(
 
 
 async def generate_mapping_suggestions(
-    data: bytes,
+    data: bytes | BinaryIO,
     filename: str,
     saved_profile_fields: dict[str, str] | None = None,
     saved_source_schema: dict[str, Any] | None = None,
     use_llm: bool = False,
     llm: BaseChatModel | None = None,
 ) -> dict[str, Any]:
-    """Run the full 5-stage mapping pipeline on an uploaded file."""
-    profile = profile_file_bytes(data, filename)
+    """Run the full 5-stage mapping pipeline on an uploaded file or stream."""
+    if isinstance(data, (bytes, bytearray)):
+        profile = profile_file_bytes(bytes(data), filename)
+    else:
+        profile = profile_file_stream(data, filename)
     columns = profile["columns"]
 
     # Reverse saved_profile_fields (canonical -> source_col) to source_col -> canonical

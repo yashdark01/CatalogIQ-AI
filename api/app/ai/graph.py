@@ -20,7 +20,7 @@ SYSTEM_PROMPT = """You are a product catalogue intelligence assistant.
 Rules:
 1. Use ONLY the supplied supplier product data as evidence.
 2. Return null for any field that is not explicitly supported by the supplied data.
-3. For every extracted attribute, set `source` to the exact field name from the input (e.g. "title", "description", "raw_data.specs").
+3. For every extracted attribute (including brand, model_number, category_path, and extracted_attributes), set `source` to the exact field name from the input (e.g. "title", "description", "raw_data.specs").
 4. NEVER invent identifiers (barcodes, GTIN, UPC, EAN), prices, certifications, or dimensions.
 5. Flag contradictions or ambiguities in `warnings`.
 """
@@ -35,7 +35,7 @@ class EvidenceField(BaseModel):
 class EnrichmentOutput(BaseModel):
     brand: EvidenceField | None = None
     model_number: EvidenceField | None = None
-    category_path: str | None = None
+    category_path: EvidenceField | None = None
     extracted_attributes: dict[str, EvidenceField] | None = Field(default_factory=dict)
     warnings: list[str] | None = Field(default_factory=list)
 
@@ -64,7 +64,9 @@ def calculate_quality_score(product: dict[str, Any], enriched: dict[str, Any]) -
         score += 10
     if product.get("barcode"):
         score += 20
-    if enriched.get("category_path"):
+    cat_raw = enriched.get("category_path")
+    cat_val = cat_raw.get("value") if isinstance(cat_raw, dict) else cat_raw
+    if cat_val:
         score += 15
     if product.get("description"):
         score += 10
@@ -220,10 +222,60 @@ def build_enrichment_graph(llm: BaseChatModel):
                 return None
             return field
 
+        def _check_category(field: Any) -> dict[str, Any] | None:
+            nonlocal unsupported
+            if field is None:
+                return None
+            if isinstance(field, str):
+                if not field.strip():
+                    return None
+                unsupported = True
+                warnings.append(
+                    "Dropped unsupported claim for 'category_path' (missing source evidence)."
+                )
+                return None
+            if not isinstance(field, dict) or field.get("value") is None:
+                return None
+            val_str = str(field.get("value") or "").strip()
+            if not val_str:
+                return None
+            src = str(field.get("source") or "").strip()
+            if src not in allowed_keys:
+                unsupported = True
+                warnings.append(
+                    f"Dropped unsupported claim for 'category_path' (unknown source '{src}')."
+                )
+                return None
+            haystack = source_map.get(src, "")
+            if not haystack:
+                unsupported = True
+                warnings.append(
+                    f"Dropped ungrounded claim for 'category_path' (empty source '{src}')."
+                )
+                return None
+            hay_tokens = set(re.findall(r"[a-z0-9]+", haystack))
+            # Check segments from most specific (leaf) to general; at least one meaningful token must be grounded.
+            cat_tokens = [t for t in re.findall(r"[a-z0-9]+", val_str.lower()) if len(t) >= 3]
+            grounded = False
+            for tok in cat_tokens:
+                if tok in hay_tokens or (tok.endswith("s") and len(tok) >= 4 and tok[:-1] in hay_tokens):
+                    grounded = True
+                    break
+                if any(ht.startswith(tok) or tok.startswith(ht) for ht in hay_tokens if len(ht) >= 4):
+                    grounded = True
+                    break
+            if not grounded:
+                unsupported = True
+                warnings.append(
+                    f"Dropped ungrounded claim for 'category_path' (value '{val_str}' not supported by '{src}')."
+                )
+                return None
+            return field
+
         validated = {
             "brand": _check_field(raw_out.get("brand"), "brand"),
             "model_number": _check_field(raw_out.get("model_number"), "model_number"),
-            "category_path": raw_out.get("category_path"),
+            "category_path": _check_category(raw_out.get("category_path")),
             "extracted_attributes": {},
             "warnings": warnings,
         }

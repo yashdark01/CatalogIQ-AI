@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
-from typing import Any
+from typing import Any, BinaryIO
 
 from app.services.mapping.header_normalizer import normalise_headers_with_collisions
-from app.services.parser import read_batches
+from app.services.parser import read_stream_batches
 
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 _GTIN_RE = re.compile(r"^\d{8,14}$")
@@ -33,18 +34,18 @@ def infer_column_type(values: list[str]) -> str:
     return "string"
 
 
-def profile_file_bytes(
-    data: bytes,
+def profile_file_stream(
+    stream: BinaryIO,
     filename: str,
     sample_limit: int = 20,
 ) -> dict[str, Any]:
     """
-    Safely profile an uploaded CSV, XLSX, or JSON file using bounded sampling.
-    Never logs or sends the entire file.
+    Safely profile an uploaded CSV, XLSX, or JSON stream using bounded sampling.
+    Never loads or sends the entire file.
     """
     sample_rows: list[dict[str, Any]] = []
     total_sampled = 0
-    for batch in read_batches(data, filename, batch_size=sample_limit):
+    for batch in read_stream_batches(stream, filename, batch_size=sample_limit):
         for _, row in batch:
             sample_rows.append(row)
             total_sampled += 1
@@ -92,3 +93,12 @@ def profile_file_bytes(
         "sample_rows": sample_rows[:5],
         "source_schema_fingerprint": fingerprint,
     }
+
+
+def profile_file_bytes(
+    data: bytes,
+    filename: str,
+    sample_limit: int = 20,
+) -> dict[str, Any]:
+    """Profile raw bytes by wrapping in BytesIO and delegating to profile_file_stream."""
+    return profile_file_stream(io.BytesIO(data), filename, sample_limit=sample_limit)

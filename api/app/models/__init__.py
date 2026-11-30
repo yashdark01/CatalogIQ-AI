@@ -10,11 +10,13 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -164,6 +166,13 @@ class SupplierMappingProfile(Base):
     __tablename__ = "supplier_mapping_profiles"
     __table_args__ = (
         UniqueConstraint("tenant_id", "supplier_id", "version", name="uq_mapping_version"),
+        Index(
+            "uq_supplier_mapping_profiles_active",
+            "tenant_id",
+            "supplier_id",
+            unique=True,
+            postgresql_where=text("is_active IS TRUE"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
