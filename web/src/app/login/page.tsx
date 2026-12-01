@@ -26,8 +26,15 @@ export default function LoginPage() {
       const user = await login({ email, password }).unwrap();
       dispatch(setUser(user));
       router.push("/dashboard");
-    } catch {
-      toast.error("Invalid credentials. Please try again.");
+    } catch (err: any) {
+      const detail = err?.data?.detail;
+      if (detail) {
+        toast.error(String(detail));
+      } else if (err?.status === "FETCH_ERROR") {
+        toast.error("Unable to reach server. Please check your connection.");
+      } else {
+        toast.error("Invalid credentials. Please try again.");
+      }
     }
   }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
   ReviewTask,
@@ -41,6 +41,17 @@ function ReviewCard({ r }: { r: ReviewTask }) {
   const extracted = (validated.extracted_attributes || {}) as Record<string, any>;
   const warnings = (validated.warnings || []) as string[];
 
+  const aiAttrEntries = Object.entries(extracted);
+  const categoryField = validated.category_path;
+  const categoryValue =
+    categoryField && typeof categoryField === "object"
+      ? categoryField.value
+      : categoryField;
+  const categorySource =
+    categoryField && typeof categoryField === "object" ? categoryField.source : null;
+  const categoryConfidence =
+    categoryField && typeof categoryField === "object" ? categoryField.confidence : null;
+
   const [overrides, setOverrides] = useState({
     canonical_title: String(r.canonical_product?.canonical_title ?? norm.title ?? ""),
     brand: String(
@@ -50,9 +61,25 @@ function ReviewCard({ r }: { r: ReviewTask }) {
       r.canonical_product?.model ?? validated.model_number?.value ?? ""
     ),
     category_path: String(
-      r.canonical_product?.category_path ?? validated.category_path ?? ""
+      r.canonical_product?.category_path ?? categoryValue ?? ""
     ),
   });
+
+  useEffect(() => {
+    setOverrides({
+      canonical_title: String(r.canonical_product?.canonical_title ?? norm.title ?? ""),
+      brand: String(
+        r.canonical_product?.brand ?? norm.brand ?? validated.brand?.value ?? ""
+      ),
+      model: String(
+        r.canonical_product?.model ?? validated.model_number?.value ?? ""
+      ),
+      category_path: String(
+        r.canonical_product?.category_path ?? categoryValue ?? ""
+      ),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [r.id, r.supplier_product_version]);
 
   const [assignReview, { isLoading: assigning }] = useAssignReviewMutation();
   const [decideReview, { isLoading: deciding }] = useDecideReviewMutation();
@@ -69,6 +96,18 @@ function ReviewCard({ r }: { r: ReviewTask }) {
   async function handleDecide(
     decision: "APPROVED" | "REJECTED" | "EDIT_APPROVE" | "MERGE"
   ) {
+    if (
+      decision === "REJECTED" &&
+      !window.confirm("Reject this product review? This marks the item as rejected.")
+    ) {
+      return;
+    }
+    if (
+      decision === "MERGE" &&
+      !window.confirm("Merge this supplier product into the existing canonical product?")
+    ) {
+      return;
+    }
     try {
       await decideReview({
         id: r.id,
@@ -86,8 +125,6 @@ function ReviewCard({ r }: { r: ReviewTask }) {
       toast.error(err?.data?.detail || "Failed to submit decision");
     }
   }
-
-  const aiAttrEntries = Object.entries(extracted);
 
   return (
     <Card>
@@ -136,7 +173,7 @@ function ReviewCard({ r }: { r: ReviewTask }) {
       </CardHeader>
 
       <CardContent className="flex flex-col gap-4">
-        <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+        <div className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded px-3 py-2">
           <strong>Review Reason:</strong> {r.reason}
         </div>
 
@@ -207,7 +244,18 @@ function ReviewCard({ r }: { r: ReviewTask }) {
                     )}
                   </dd>
                   <dt className="text-muted-foreground">Category</dt>
-                  <dd className="font-medium">{validated.category_path ?? "—"}</dd>
+                  <dd className="font-medium">
+                    {categoryValue ?? "—"}{" "}
+                    {categorySource && (
+                      <span className="text-[10px] text-muted-foreground">
+                        ({categorySource}
+                        {categoryConfidence != null
+                          ? ` · ${Math.round(categoryConfidence * 100)}%`
+                          : ""}
+                        )
+                      </span>
+                    )}
+                  </dd>
                 </dl>
 
                 {aiAttrEntries.length > 0 && (
@@ -371,7 +419,9 @@ export default function ReviewsPage() {
   const { data: reviews = [], isLoading } = useGetReviewsQuery(
     tab === "AUDIT" ? "PENDING" : tab
   );
-  const { data: auditEvents = [], isLoading: loadingAudit } = useGetAuditEventsQuery();
+  const { data: auditEvents = [], isLoading: loadingAudit } = useGetAuditEventsQuery(undefined, {
+    skip: tab !== "AUDIT",
+  });
 
   return (
     <div className="max-w-6xl mx-auto w-full flex flex-col gap-6">

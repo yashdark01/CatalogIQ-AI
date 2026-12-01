@@ -56,8 +56,10 @@ cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.eval_ai --mode
 cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.benchmark_import
 ```
 
-### Test Coverage Breakdown (91 Tests)
+### Test Coverage Breakdown (100+ Tests)
 - `tests/test_api_crud_matrix.py`: 40 test cases covering all endpoints, unauthenticated `401` checks, RBAC `403`, cross-tenant `404`, validation `422`, state-machine `409`, and cascade delete.
+- `tests/test_hardening_review_fixes.py`: Mapping approval invalid-field blocking, AI category evidence validation, mapping reject authorization, startup `validate_production_settings()`, ranked >100 candidate retrieval, concurrent mapping profile versioning, streaming `spool_upload_file`, and full failed-rows CSV export.
+- `tests/test_ai_hardening_and_hybrid_matching.py`: `include_raw=True` token accounting, LLM failure cache isolation, strict `attributes` provenance, 384-dim embeddings & hybrid scorer, `/metrics/prometheus`, and production 500 error redaction.
 - `tests/test_phase1_security_correctness.py`: Fuzzy matching thresholds, AI evidence value grounding, and `supplier_operator` membership scoping.
 - `tests/test_worker_concurrency.py`: Concurrent `Idempotency-Key` race handling, renewable Redis leases, and stale `PROCESSING` recovery.
 - `tests/test_intelligent_mapping.py`: Header normalisation/collisions, GTIN leading-zero profiling, ambiguity & type validation, LLM timeout fallback, schema drift, and mapping API lifecycle.
@@ -67,7 +69,7 @@ cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.benchmark_impo
 
 ### CI/CD Pipeline
 GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) runs on pushes (`main`, `feat/**`) and PRs to `main`:
-- `api-test`: Postgres 16 + Redis 7 services, MinIO container, `compileall`, `uv run pytest -v --ignore=tests/test_ai_eval.py` (LLM evals are excluded from CI and run locally), and `benchmark_import`.
+- `api-test`: `pgvector/pgvector:pg16` + Redis 7 services, MinIO container, `compileall`, `uv run pytest -v --ignore=tests/test_ai_eval.py` (LLM evals are excluded from CI and run locally), and `benchmark_import`.
 - `web-check`: `npm install`, `npx tsc --noEmit`, `npm run lint` (configured via `web/.eslintrc.json`), and `npm run build`.
 - `docker-build`: `cp .env.example .env` + `docker compose build`.
 
@@ -77,8 +79,8 @@ GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) run
 
 Before deploying to a live production environment, complete the following hardening steps:
 
-1. **HTTPS & Cookie Security:** Set `secure=True` on `catalogue_session` in `api/app/api/routes/auth.py` behind TLS termination.
+1. **HTTPS & Cookie Security:** Set `ENV=production` and `COOKIE_SECURE=true` behind TLS termination (enforced automatically at startup via `validate_production_settings()` in `main.py` and `worker.py`).
 2. **Secrets Rotation:** Replace all dev defaults (`JWT_SECRET` >= 32 bytes, Postgres, MinIO, seed passwords).
 3. **Live Channel Adapters:** Replace `amazon_sandbox`, `shopify_sandbox`, and `flipkart_sandbox` in `api/app/services/channels.py` with authenticated production API clients.
-4. **Database Migrations:** Enforce Alembic migrations (`make migrate`) for all schema changes rather than `Base.metadata.create_all`.
-5. **Rate Limiting & Observability:** Add rate limiting on login/upload endpoints, automated Postgres/MinIO backups, worker dead-letter alerting, and centralized log/metric collection.
+4. **Database Migrations:** Enforce Alembic migrations (`make migrate`, up to `0010_hybrid_matching.py`) for all schema changes rather than `Base.metadata.create_all`.
+5. **Rate Limiting & Observability:** Add rate limiting on login/upload endpoints, automated Postgres/MinIO backups, Prometheus scraping on `/metrics/prometheus`, worker dead-letter alerting (`dlq_depths` on `/metrics`), and centralized log/metric collection.

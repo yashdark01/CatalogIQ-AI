@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { toast } from "sonner";
@@ -124,11 +124,13 @@ export default function ImportDetailPage() {
     refetch: refetchJob,
   } = useGetImportQuery(id);
   const [rowFilter, setRowFilter] = useState<string>("");
+  const [rowOffset, setRowOffset] = useState<number>(0);
+  const ROW_PAGE_SIZE = 50;
   const { data: rows = [], refetch: refetchRows } = useGetImportRowsQuery({
     id,
     status: rowFilter || undefined,
-    limit: 50,
-    offset: 0,
+    limit: ROW_PAGE_SIZE,
+    offset: rowOffset,
   });
   const [retryImport, { isLoading: retrying }] = useRetryImportMutation();
   const [cancelImport, { isLoading: cancelling }] = useCancelImportMutation();
@@ -147,12 +149,20 @@ export default function ImportDetailPage() {
   const [live, setLive] = useState<LiveEvent | null>(null);
   const [eventLog, setEventLog] = useState<LiveEvent[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
+  const enrichEsRef = useRef<EventSource | null>(null);
+
+  useEffect(() => {
+    return () => {
+      enrichEsRef.current?.close();
+      enrichEsRef.current = null;
+    };
+  }, []);
 
   // Connect to SSE stream whenever job is active or on initial load
   useEffect(() => {
     if (!id) return;
     const es = new EventSource(`/api/v1/catalog/imports/${id}/events`);
-    setSseConnected(true);
+    es.onopen = () => setSseConnected(true);
 
     es.onmessage = (e) => {
       try {
@@ -247,6 +257,9 @@ export default function ImportDetailPage() {
   }
 
   async function handleDelete() {
+    if (!window.confirm(`Delete import "${job?.filename ?? id}"? This cannot be undone.`)) {
+      return;
+    }
     try {
       await deleteImport(id).unwrap();
       toast.success("Import deleted");
@@ -272,7 +285,9 @@ export default function ImportDetailPage() {
       setEnrichingLive(true);
       setEnrichStatusMsg("Queued for AI enrichment…");
 
+      enrichEsRef.current?.close();
       const es = new EventSource(`/api/v1/catalog/imports/${id}/events?watch=enrich`);
+      enrichEsRef.current = es;
       es.onmessage = (e) => {
         try {
           const ev: LiveEvent = JSON.parse(e.data);
@@ -282,6 +297,7 @@ export default function ImportDetailPage() {
           }
           if (ev.step === "ENRICHMENT_COMPLETED" || ev.step === "ENRICHMENT_FAILED") {
             es.close();
+            enrichEsRef.current = null;
             setEnrichingLive(false);
           }
         } catch {
@@ -290,6 +306,7 @@ export default function ImportDetailPage() {
       };
       es.onerror = () => {
         es.close();
+        enrichEsRef.current = null;
         setEnrichingLive(false);
       };
     } catch (err: any) {
@@ -352,6 +369,7 @@ export default function ImportDetailPage() {
             <Button
               size="sm"
               variant="ghost"
+              aria-label="Rename import"
               onClick={() => {
                 setNewName(job.filename);
                 setEditingName((v) => !v);
@@ -360,7 +378,13 @@ export default function ImportDetailPage() {
               <Pencil className="h-4 w-4" />
             </Button>
             {currentStatus !== "PROCESSING" && (
-              <Button size="sm" variant="ghost" onClick={handleDelete} disabled={deleting}>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label="Delete import"
+                onClick={handleDelete}
+                disabled={deleting}
+              >
                 <Trash2 className="h-4 w-4 text-destructive" />
               </Button>
             )}
@@ -397,7 +421,7 @@ export default function ImportDetailPage() {
           <CardTitle className="text-sm font-medium">Workflow Progress</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          <div className="grid grid-cols-6 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
             {WORKFLOW_STEPS.map((s, idx) => {
               const isDone =
                 idx < activeIdx ||
@@ -417,7 +441,7 @@ export default function ImportDetailPage() {
                       : isFailed
                       ? "border-destructive bg-destructive/5 text-destructive"
                       : isDone
-                      ? "border-green-200 bg-green-50/50 text-green-800"
+                      ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400"
                       : "text-muted-foreground"
                   }`}
                 >
@@ -484,6 +508,7 @@ export default function ImportDetailPage() {
           <CardContent className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-3">
               <select
+                aria-label="Select AI model for enrichment"
                 value={
                   selectedModelKey ||
                   (aiModels
@@ -568,11 +593,11 @@ export default function ImportDetailPage() {
             <Row label="Processed rows" value={processedRows} />
             <Row
               label="Valid rows"
-              value={<span className="text-green-700">{validRows}</span>}
+              value={<span className="text-green-700 dark:text-green-400">{validRows}</span>}
             />
             <Row
               label="Review rows"
-              value={<span className="text-yellow-700">{reviewRows}</span>}
+              value={<span className="text-yellow-700 dark:text-yellow-400">{reviewRows}</span>}
             />
             <Row
               label="Failed rows"
@@ -587,28 +612,15 @@ export default function ImportDetailPage() {
         <CardHeader className="flex flex-row items-center justify-between gap-2 flex-wrap">
           <CardTitle className="text-sm font-medium">Row Results &amp; Errors</CardTitle>
           <div className="flex items-center gap-2 flex-wrap">
-            {failedRows > 0 && rows.some((r) => r.status === "FAILED") && (
+            {failedRows > 0 && (
               <Button
                 size="sm"
                 variant="outline"
                 onClick={() => {
-                  const failed = rows.filter((r) => r.status === "FAILED");
-                  const csv = [
-                    "row_key,supplier_sku,error_code,error_detail",
-                    ...failed.map(
-                      (r) =>
-                        `"${r.source_record_key}","${r.supplier_sku ?? ""}","${
-                          r.error_code ?? ""
-                        }","${(r.error_detail ?? "").replace(/"/g, '""')}"`
-                    ),
-                  ].join("\n");
-                  const blob = new Blob([csv], { type: "text/csv" });
-                  const url = URL.createObjectURL(blob);
                   const a = document.createElement("a");
-                  a.href = url;
+                  a.href = `/api/v1/catalog/imports/${id}/rows/export?status=FAILED`;
                   a.download = `failed_rows_${id.slice(0, 8)}.csv`;
                   a.click();
-                  URL.revokeObjectURL(url);
                 }}
               >
                 <Download className="h-3.5 w-3.5 mr-1" />
@@ -626,7 +638,10 @@ export default function ImportDetailPage() {
                 key={t.label}
                 size="sm"
                 variant={rowFilter === t.val ? "default" : "outline"}
-                onClick={() => setRowFilter(t.val)}
+                onClick={() => {
+                  setRowFilter(t.val);
+                  setRowOffset(0);
+                }}
               >
                 {t.label}
               </Button>
@@ -672,6 +687,31 @@ export default function ImportDetailPage() {
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+          {(rowOffset > 0 || rows.length === ROW_PAGE_SIZE) && (
+            <div className="flex items-center justify-between pt-3 text-xs text-muted-foreground">
+              <span>
+                Showing {rowOffset + 1}–{rowOffset + rows.length}
+              </span>
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={rowOffset === 0}
+                  onClick={() => setRowOffset((o) => Math.max(0, o - ROW_PAGE_SIZE))}
+                >
+                  Previous
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={rows.length < ROW_PAGE_SIZE}
+                  onClick={() => setRowOffset((o) => o + ROW_PAGE_SIZE)}
+                >
+                  Next
+                </Button>
+              </div>
             </div>
           )}
         </CardContent>

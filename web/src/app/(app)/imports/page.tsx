@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
 import {
@@ -40,31 +41,44 @@ export default function ImportsListPage() {
   const [retryImport] = useRetryImportMutation();
   const [cancelImport] = useCancelImportMutation();
   const [deleteImport] = useDeleteImportMutation();
+  const [pendingId, setPendingId] = useState<string | null>(null);
 
   async function handleRetry(id: string) {
+    setPendingId(id);
     try {
       await retryImport(id).unwrap();
       toast.success("Import re-queued");
     } catch {
       toast.error("Failed to retry import");
+    } finally {
+      setPendingId(null);
     }
   }
 
   async function handleCancel(id: string) {
+    setPendingId(id);
     try {
       await cancelImport(id).unwrap();
       toast.success("Import cancelled");
     } catch {
       toast.error("Failed to cancel import");
+    } finally {
+      setPendingId(null);
     }
   }
 
-  async function handleDelete(id: string) {
+  async function handleDelete(id: string, filename: string) {
+    if (!window.confirm(`Delete import "${filename}"? This cannot be undone.`)) {
+      return;
+    }
+    setPendingId(id);
     try {
       await deleteImport(id).unwrap();
       toast.success("Import deleted");
     } catch {
       toast.error("Failed to delete import");
+    } finally {
+      setPendingId(null);
     }
   }
 
@@ -139,6 +153,8 @@ export default function ImportsListPage() {
                           size="sm"
                           variant="ghost"
                           title="Cancel"
+                          aria-label={`Cancel ${j.filename}`}
+                          disabled={pendingId === j.id}
                           onClick={() => handleCancel(j.id)}
                         >
                           <Ban className="h-3.5 w-3.5" />
@@ -151,6 +167,8 @@ export default function ImportsListPage() {
                           size="sm"
                           variant="ghost"
                           title="Retry"
+                          aria-label={`Retry ${j.filename}`}
+                          disabled={pendingId === j.id}
                           onClick={() => handleRetry(j.id)}
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
@@ -161,7 +179,9 @@ export default function ImportsListPage() {
                           size="sm"
                           variant="ghost"
                           title="Delete"
-                          onClick={() => handleDelete(j.id)}
+                          aria-label={`Delete ${j.filename}`}
+                          disabled={pendingId === j.id}
+                          onClick={() => handleDelete(j.id, j.filename)}
                         >
                           <Trash2 className="h-3.5 w-3.5 text-destructive" />
                         </Button>

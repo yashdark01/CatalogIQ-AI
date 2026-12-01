@@ -16,6 +16,7 @@ import { Sheet } from "@/components/ui/sheet";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAppSelector } from "@/store/hooks";
 import { Boxes, Check, ClipboardCheck, Search, Send, Store } from "lucide-react";
 
 function statusVariant(status: string) {
@@ -33,14 +34,20 @@ function statusVariant(status: string) {
 }
 
 export default function ProductsPage() {
+  const role = useAppSelector((s) => s.auth.user?.role);
+  const canManageCatalog = role === "tenant_admin" || role === "catalogue_manager";
   const { data: products = [], isLoading } = useGetProductsQuery();
-  const [approveProduct, { isLoading: approving }] = useApproveProductMutation();
-  const [publishProduct, { isLoading: publishing }] = usePublishProductMutation();
+  const [approveProduct] = useApproveProductMutation();
+  const [publishProduct] = usePublishProductMutation();
   const [channelByProduct, setChannelByProduct] = useState<Record<string, string>>({});
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(0);
+  const PAGE_SIZE = 25;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [drawerProduct, setDrawerProduct] = useState<CanonicalProduct | null>(null);
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const [bulkApproving, setBulkApproving] = useState(false);
 
   const filtered = useMemo(() => {
     return products.filter((p) => {
@@ -54,36 +61,51 @@ export default function ProductsPage() {
     });
   }, [products, statusFilter, search]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const pagedProducts = filtered.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
   async function handleApprove(id: string) {
+    setPendingId(id);
     try {
       await approveProduct(id).unwrap();
       toast.success("Product approved for publishing");
-    } catch {
-      toast.error("Failed to approve product");
+    } catch (err: any) {
+      toast.error(err?.data?.detail || "Failed to approve product");
+    } finally {
+      setPendingId(null);
     }
   }
 
   async function handleBulkApprove() {
+    setBulkApproving(true);
     let ok = 0;
+    let failed = 0;
     for (const id of selectedIds) {
       try {
         await approveProduct(id).unwrap();
         ok += 1;
       } catch {
-        // continue
+        failed += 1;
       }
     }
+    setBulkApproving(false);
     setSelectedIds(new Set());
-    if (ok > 0) toast.success(`Approved ${ok} product(s)`);
+    if (ok > 0 && failed === 0) toast.success(`Approved ${ok} product(s)`);
+    else if (ok > 0 && failed > 0) toast.warning(`Approved ${ok} product(s), ${failed} failed`);
+    else if (failed > 0) toast.error(`Failed to approve ${failed} product(s)`);
   }
 
   async function handlePublish(id: string) {
     const channel = channelByProduct[id] || "amazon_sandbox";
+    setPendingId(id);
     try {
       await publishProduct({ id, channel }).unwrap();
       toast.success(`Queued publish to ${channel}`);
     } catch (err: any) {
       toast.error(err?.data?.detail || "Failed to publish product");
+    } finally {
+      setPendingId(null);
     }
   }
 
@@ -146,10 +168,10 @@ export default function ProductsPage() {
             </button>
           ))}
         </div>
-        {selectedIds.size > 0 && (
-          <Button size="sm" onClick={handleBulkApprove} disabled={approving} className="ml-auto">
+        {canManageCatalog && selectedIds.size > 0 && (
+          <Button size="sm" onClick={handleBulkApprove} disabled={bulkApproving} className="ml-auto">
             <Check className="h-3.5 w-3.5 mr-1" />
-            Approve Selected ({selectedIds.size})
+            {bulkApproving ? "Approving…" : `Approve Selected (${selectedIds.size})`}
           </Button>
         )}
       </div>
@@ -188,19 +210,22 @@ export default function ProductsPage() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((p) => (
+              {pagedProducts.map((p) => (
                 <tr
                   key={p.id}
                   onClick={() => setDrawerProduct(p)}
                   className="border-b last:border-b-0 hover:bg-muted/30 cursor-pointer"
                 >
                   <td className="px-3 py-3" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      checked={selectedIds.has(p.id)}
-                      onChange={() => toggleSelect(p.id)}
-                      className="rounded border-input"
-                    />
+                    {canManageCatalog && (
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${p.canonical_title}`}
+                        checked={selectedIds.has(p.id)}
+                        onChange={() => toggleSelect(p.id)}
+                        className="rounded border-input"
+                      />
+                    )}
                   </td>
                   <td className="px-4 py-3 font-medium max-w-xs truncate">{p.canonical_title}</td>
                   <td className="px-4 py-3 text-muted-foreground text-xs">
@@ -214,50 +239,78 @@ export default function ProductsPage() {
                     <Badge variant={statusVariant(p.status) as any}>{p.status}</Badge>
                   </td>
                   <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                    <div className="inline-flex items-center gap-1.5">
-                      {p.status !== "APPROVED" && p.status !== "REJECTED" && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={approving}
-                          onClick={() => handleApprove(p.id)}
-                        >
-                          <Check className="h-3.5 w-3.5 mr-1" />
-                          Approve
-                        </Button>
-                      )}
-                      {p.status === "APPROVED" && (
-                        <>
-                          <select
-                            value={channelByProduct[p.id] || "amazon_sandbox"}
-                            onChange={(e) =>
-                              setChannelByProduct((prev) => ({
-                                ...prev,
-                                [p.id]: e.target.value,
-                              }))
-                            }
-                            className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-                          >
-                            <option value="amazon_sandbox">Amazon Sandbox</option>
-                            <option value="shopify_sandbox">Shopify Sandbox</option>
-                            <option value="flipkart_sandbox">Flipkart Sandbox</option>
-                          </select>
+                    {canManageCatalog && (
+                      <div className="inline-flex items-center gap-1.5">
+                        {p.status !== "APPROVED" && p.status !== "REJECTED" && (
                           <Button
                             size="sm"
-                            disabled={publishing}
-                            onClick={() => handlePublish(p.id)}
+                            variant="outline"
+                            disabled={pendingId === p.id || bulkApproving}
+                            onClick={() => handleApprove(p.id)}
                           >
-                            <Send className="h-3.5 w-3.5 mr-1" />
-                            Publish
+                            <Check className="h-3.5 w-3.5 mr-1" />
+                            {pendingId === p.id ? "Approving…" : "Approve"}
                           </Button>
-                        </>
-                      )}
-                    </div>
+                        )}
+                        {p.status === "APPROVED" && (
+                          <>
+                            <select
+                              aria-label={`Target channel for ${p.canonical_title}`}
+                              value={channelByProduct[p.id] || "amazon_sandbox"}
+                              onChange={(e) =>
+                                setChannelByProduct((prev) => ({
+                                  ...prev,
+                                  [p.id]: e.target.value,
+                                }))
+                              }
+                              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                            >
+                              <option value="amazon_sandbox">Amazon Sandbox</option>
+                              <option value="shopify_sandbox">Shopify Sandbox</option>
+                              <option value="flipkart_sandbox">Flipkart Sandbox</option>
+                            </select>
+                            <Button
+                              size="sm"
+                              disabled={pendingId === p.id}
+                              onClick={() => handlePublish(p.id)}
+                            >
+                              <Send className="h-3.5 w-3.5 mr-1" />
+                              {pendingId === p.id ? "Publishing…" : "Publish"}
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between px-4 py-2.5 border-t text-xs text-muted-foreground">
+              <span>
+                Page {safePage + 1} of {totalPages} ({filtered.length} products)
+              </span>
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={safePage === 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                >
+                  Previous
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={safePage >= totalPages - 1}
+                  onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                >
+                  Next
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

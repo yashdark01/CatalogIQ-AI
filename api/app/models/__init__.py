@@ -21,6 +21,13 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+try:
+    from pgvector.sqlalchemy import Vector as _PgVector
+
+    EmbeddingType = _PgVector(384)
+except ImportError:
+    EmbeddingType = JSONB
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -251,6 +258,7 @@ class CanonicalProduct(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     category_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     attributes: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    embedding: Mapped[list[float] | None] = mapped_column(EmbeddingType, nullable=True)
     quality_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="NEEDS_REVIEW")

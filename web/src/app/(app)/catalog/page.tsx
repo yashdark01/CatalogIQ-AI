@@ -171,7 +171,7 @@ export default function CatalogPage() {
 
       {/* Missing Supplier Approval Gate */}
       {inspection && (
-        <Card className="border-amber-300 bg-amber-50/30">
+        <Card className="border-amber-300 dark:border-amber-800 bg-amber-50/30 dark:bg-amber-950/20">
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
               <AlertTriangle className="h-5 w-5 text-amber-600" />
@@ -266,6 +266,7 @@ export default function CatalogPage() {
               className="w-56 h-9"
             />
             <select
+              aria-label="Filter by supplier"
               value={filterSupplier}
               onChange={(e) => setFilterSupplier(e.target.value)}
               className="h-9 rounded-md border border-input bg-background px-3 text-sm"
@@ -279,6 +280,7 @@ export default function CatalogPage() {
               ))}
             </select>
             <select
+              aria-label="Filter by status"
               value={filterStatus}
               onChange={(e) => setFilterStatus(e.target.value)}
               className="h-9 rounded-md border border-input bg-background px-3 text-sm"

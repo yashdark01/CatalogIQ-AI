@@ -39,6 +39,7 @@ function NewImportContent() {
   const [saveProfile, setSaveProfile] = useState(true);
   const [profileName, setProfileName] = useState("Default Profile");
   const [mappingRun, setMappingRun] = useState<any | null>(null);
+  const [approvedRunId, setApprovedRunId] = useState<string | null>(null);
   const [editableMappings, setEditableMappings] = useState<any[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -95,11 +96,14 @@ function NewImportContent() {
   async function handleFinalSubmit() {
     if (!mappingRun || !file || !supplierId) return;
     try {
-      await approveMappingRun({
-        id: mappingRun.mapping_run_id,
-        save_profile: saveProfile,
-        profile_name: profileName.trim() || "Default Profile",
-      }).unwrap();
+      if (approvedRunId !== mappingRun.mapping_run_id) {
+        await approveMappingRun({
+          id: mappingRun.mapping_run_id,
+          save_profile: saveProfile,
+          profile_name: profileName.trim() || "Default Profile",
+        }).unwrap();
+        setApprovedRunId(mappingRun.mapping_run_id);
+      }
 
       const form = new FormData();
       form.append("supplier_id", supplierId);
@@ -309,6 +313,7 @@ function NewImportContent() {
                       <td className="px-3 py-2 font-mono font-medium">{m.source_field}</td>
                       <td className="px-3 py-2">
                         <select
+                          aria-label={`Target canonical field for ${m.source_field}`}
                           value={m.status === "rejected" ? "__IGNORE__" : m.target_field || ""}
                           onChange={(e) => {
                             const val = e.target.value;

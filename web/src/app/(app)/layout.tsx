@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
-import { useGetMeQuery, useGetReviewsQuery, useLogoutMutation } from "@/store/catalogApi";
+import { catalogApi, useGetMeQuery, useGetReviewsQuery, useLogoutMutation } from "@/store/catalogApi";
 import { useAppDispatch } from "@/store/hooks";
 import { setUser, clearUser } from "@/store/authSlice";
 import { Button } from "@/components/ui/button";
@@ -80,9 +80,13 @@ function SidebarContent({
   const pathname = usePathname();
 
   async function handleLogout() {
-    await logout();
-    dispatch(clearUser());
-    router.push("/login");
+    try {
+      await logout();
+    } finally {
+      dispatch(catalogApi.util.resetApiState());
+      dispatch(clearUser());
+      router.push("/login");
+    }
   }
 
   return (
@@ -240,6 +244,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           <div className="relative z-10 w-64 h-full border-r shadow-xl">
             <button
               type="button"
+              aria-label="Close navigation menu"
               onClick={() => setMobileOpen(false)}
               className="absolute right-2 top-3 rounded-md p-1.5 text-muted-foreground hover:bg-accent"
             >

@@ -1,6 +1,7 @@
 """LangGraph evidence-grounded product enrichment & quality-scoring pipeline."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -12,6 +13,15 @@ from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, Field
 
 from app.ai.providers import get_chat_model
+from app.core.config import settings
+from app.core.metrics import (
+    GROUNDING_FAILURES_TOTAL,
+    LLM_LATENCY_SECONDS,
+    LLM_REQUESTS_TOTAL,
+    LLM_TOKENS_TOTAL,
+)
+
+MAX_EVIDENCE_CHARS = 6000
 
 PROMPT_VERSION = "1.0"
 SCHEMA_VERSION = "1.0"
@@ -53,6 +63,7 @@ class EnrichmentState(TypedDict, total=False):
     route_decision: str
     node_latencies_ms: dict[str, float]
     token_usage: dict[str, int]
+    llm_error: bool
 
 
 def calculate_quality_score(product: dict[str, Any], enriched: dict[str, Any]) -> int:
@@ -109,8 +120,8 @@ def build_enrichment_graph(llm: BaseChatModel):
         keys |= {f"normalized_data.attributes.{k}" for k in norm_attrs.keys()}
 
         payload = {"normalized_data": norm, "raw_data": raw}
-        full_text = json.dumps(payload, ensure_ascii=False, default=str).lower()
-        source_text_map: dict[str, str] = {"attributes": full_text}
+        attr_text = " ".join(str(v or "").lower() for v in norm_attrs.values()).strip()
+        source_text_map: dict[str, str] = {"attributes": attr_text}
         for k, v in raw.items():
             s = str(v or "").lower()
             source_text_map[k] = s
@@ -128,27 +139,43 @@ def build_enrichment_graph(llm: BaseChatModel):
             source_text_map[f"attributes.{k}"] = s
             source_text_map[f"normalized_data.attributes.{k}"] = s
 
+        evidence_json = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(evidence_json) > MAX_EVIDENCE_CHARS:
+            evidence_json = evidence_json[:MAX_EVIDENCE_CHARS]
         latencies = dict(state.get("node_latencies_ms") or {})
         latencies["load_evidence"] = round((time.perf_counter() - t_start) * 1000, 3)
         return {
             "evidence_keys": keys,
             "source_text_map": source_text_map,
-            "evidence_text": json.dumps(payload, ensure_ascii=False, default=str),
+            "evidence_text": evidence_json,
             "node_latencies_ms": latencies,
         }
 
     async def extract_and_classify(state: EnrichmentState) -> EnrichmentState:
         t_start = time.perf_counter()
-        structured_llm = llm.with_structured_output(EnrichmentOutput)
+        structured_llm = llm.with_structured_output(EnrichmentOutput, include_raw=True)
         messages = [
             SystemMessage(content=SYSTEM_PROMPT),
             HumanMessage(content=f"Extract structured attributes from:\n{state['evidence_text']}"),
         ]
-        try:
-            result = await structured_llm.ainvoke(messages)
-        except Exception as exc:
+        result = None
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                result = await asyncio.wait_for(
+                    structured_llm.ainvoke(messages),
+                    timeout=float(settings.AI_TIMEOUT_SECONDS),
+                )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.5 * (2**attempt))
+
+        if last_exc is not None:
             out = EnrichmentOutput(
-                warnings=[f"LLM structured output failed ({type(exc).__name__}); routed to manual review."]
+                warnings=[f"LLM structured output failed ({type(last_exc).__name__}); routed to manual review."]
             ).model_dump()
             latencies = dict(state.get("node_latencies_ms") or {})
             latencies["extract_and_classify"] = round((time.perf_counter() - t_start) * 1000, 3)
@@ -156,15 +183,23 @@ def build_enrichment_graph(llm: BaseChatModel):
                 "llm_output": out,
                 "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
                 "node_latencies_ms": latencies,
+                "llm_error": True,
             }
-        if isinstance(result, BaseModel):
-            out = result.model_dump()
-        elif isinstance(result, dict):
-            out = result
+
+        raw_msg = None
+        parsed_obj = result
+        if isinstance(result, dict) and "parsed" in result:
+            raw_msg = result.get("raw")
+            parsed_obj = result.get("parsed")
+
+        if isinstance(parsed_obj, BaseModel):
+            out = parsed_obj.model_dump()
+        elif isinstance(parsed_obj, dict):
+            out = parsed_obj
         else:
             out = EnrichmentOutput().model_dump()
 
-        usage = getattr(result, "usage_metadata", None) or {}
+        usage = getattr(raw_msg, "usage_metadata", None) or getattr(result, "usage_metadata", None) or {}
         if not usage and isinstance(result, dict):
             usage = result.get("usage_metadata") or {}
         prompt_t = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
@@ -180,6 +215,7 @@ def build_enrichment_graph(llm: BaseChatModel):
                 "total_tokens": total_t,
             },
             "node_latencies_ms": latencies,
+            "llm_error": False,
         }
 
     def validate_output(state: EnrichmentState) -> EnrichmentState:
@@ -343,16 +379,31 @@ async def run_enrichment(
         }
     )
     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+    prov_label = provider or settings.AI_DEFAULT_PROVIDER
+    mod_label = model or settings.AI_DEFAULT_MODEL
+    has_err = bool(final_state.get("llm_error"))
+    has_unsup = bool(final_state.get("has_unsupported_ai_claim"))
+    usage = final_state.get("token_usage") or {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+    LLM_REQUESTS_TOTAL.labels(prov_label, mod_label, "error" if has_err else "ok").inc()
+    LLM_LATENCY_SECONDS.labels(prov_label, mod_label).observe(latency_ms / 1000.0)
+    if usage.get("prompt_tokens"):
+        LLM_TOKENS_TOTAL.labels(prov_label, mod_label, "prompt").inc(usage["prompt_tokens"])
+    if usage.get("completion_tokens"):
+        LLM_TOKENS_TOTAL.labels(prov_label, mod_label, "completion").inc(usage["completion_tokens"])
+    if has_unsup:
+        GROUNDING_FAILURES_TOTAL.inc()
+
     return {
         "validated_output": final_state.get("validated_output") or {},
-        "has_unsupported_ai_claim": bool(final_state.get("has_unsupported_ai_claim")),
+        "has_unsupported_ai_claim": has_unsup,
         "quality_score": int(final_state.get("quality_score") or 0),
         "route_decision": final_state.get("route_decision") or "NEEDS_REVIEW",
         "latency_ms": latency_ms,
         "node_latencies_ms": final_state.get("node_latencies_ms") or {},
-        "token_usage": final_state.get("token_usage") or {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        },
+        "token_usage": usage,
+        "llm_error": has_err,
     }

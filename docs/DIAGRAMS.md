@@ -158,24 +158,31 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-  Input["SupplierProduct Row (normalized_data + raw_data attributes)"] --> Graph["LangGraph: extract_and_classify"]
-  Graph --> Extract["Extract Brand, Model, Category Path, Attributes, SEO Copy"]
-  Extract --> Ground["Grounding Check: Strip Unsupported AI Claims"]
-  Ground --> Score["Compute Quality Score & Confidence"]
-  Score --> SaveRun["Persist EnrichmentRun"]
+  Input["SupplierProduct Row (normalized_data + raw_data attributes)"] --> Load["Node 1: load_evidence (strict provenance map, 6000-char bound)"]
+  Load --> Extract["Node 2: extract_and_classify (include_raw=True tokens, timeout + 3x backoff)"]
+  Extract --> Ground["Node 3: validate_output (ground brand, model, category_path & attributes)"]
+  Ground --> Score["Node 4: calculate_quality (completeness 0-100 & policy routing)"]
+  Score --> SaveRun["Persist EnrichmentRun (COMPLETED or FAILED; never cache failures)"]
 
-  SaveRun --> MatchStep{"Deterministic & Fuzzy Matching"}
-  MatchStep -->|"Exact Barcode Match & No Variant Conflict"| LinkExisting["Link SupplierOffer to Existing CanonicalProduct"]
-  MatchStep -->|"Fuzzy Candidate or Variant Conflict"| FlagReview["Create ReviewTask (decision = REVIEW)"]
-  MatchStep -->|"No Match Found"| CreateNew["Create New CanonicalProduct + SupplierOffer"]
+  SaveRun --> StageA{"Stage A: Exact Barcode?"}
+  StageA -->|"Hit & No Variant Conflict"| LinkExisting["Link SupplierOffer to Existing CanonicalProduct"]
+  StageA -->|"Hit + Variant Conflict"| FlagReview["Create/Update ReviewTask (decision = REVIEW)"]
+  StageA -->|"Miss"| StageB["Stage B: Hybrid Retrieval (pg_trgm Lexical + fastembed/pgvector Semantic -> RRF)"]
+  StageB --> StageC["Stage C: Multi-Signal Scorer + Variant Guard"]
+  StageC -->|"Score >= 0.90 & No Conflict"| LinkExisting
+  StageC -->|"Score 0.60..0.89 or Variant Conflict"| FlagReview
+  StageC -->|"Score < 0.60"| CreateNew["Create CanonicalProduct (with 384-dim embedding) + SupplierOffer"]
 
-  CreateNew --> ConfGate{"Confidence >= Threshold & No Warnings?"}
+  CreateNew --> ConfGate{"Score >= 70 & No Warnings/Claims?"}
   ConfGate -->|"Yes"| Ready["CanonicalProduct = READY_FOR_APPROVAL"]
   ConfGate -->|"No"| NeedsRev["CanonicalProduct = NEEDS_REVIEW + ReviewTask"]
   FlagReview --> NeedsRev
 ```
 
-### Theory & Explanation: Grounded AI & Safe Entity Resolution
-- **Grounded Extraction (Anti-Hallucination):** The LangGraph pipeline (`extract_and_classify`) extracts structured attributes, brand, model, category path, and SEO copy, then runs a grounding check that strips any AI claim not supported by the source row's `normalized_data` or `raw_data` attributes.
-- **Deterministic First, Fuzzy Second:** Matching prioritizes exact `barcode` (GTIN/EAN/UPC) matches to merge identical products across multiple suppliers into a single `CanonicalProduct` with multiple `SupplierOffer` rows. When fuzzy title/brand similarity detects a potential variant conflict (e.g., different size, color, or capacity), it refuses to auto-merge and routes the pair to `ReviewTask` for a human decision.
+### Theory & Explanation: Grounded AI & 3-Stage Hybrid Entity Resolution
+- **Grounded Extraction (Anti-Hallucination):** The 4-node LangGraph pipeline (`load_evidence -> extract_and_classify -> validate_output -> calculate_quality`) captures real token usage (`include_raw=True`), retries transient LLM errors without poisoning the `enrichment_runs` cache, and strips any brand, model, category, or attribute claim not supported by its cited source field.
+- **3-Stage Hybrid Matching (`ALGORITHM_VERSION = "2.0"`):**
+  - **Stage A:** Exact `barcode` (GTIN/EAN/UPC) lookup merges identical products across suppliers.
+  - **Stage B (Lexical + Semantic RRF):** Retrieves top candidates from both PostgreSQL `pg_trgm`/ranked `ilike` and `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim) `pgvector` cosine similarity, fused via **Reciprocal Rank Fusion (RRF)**.
+  - **Stage C (Scorer & Variant Guard):** Combines `brand`, `model`, `title`, `vector`, and `attributes` signals while blocking auto-merges whenever `size`, `colour`/`color`, `capacity`, `voltage`, or `pack_quantity` conflict.
 

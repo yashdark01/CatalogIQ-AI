@@ -199,11 +199,22 @@ const baseQuery = fetchBaseQuery({
   baseUrl: "/api/v1",
   credentials: "include",
   responseHandler: async (response) => {
-    const json = await response.json();
-    if (!response.ok) {
-      return { error: json };
+    if (response.status === 204) {
+      return null;
     }
-    return json.data;
+    const text = await response.text();
+    let parsed: any = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { detail: text };
+      }
+    }
+    if (!response.ok) {
+      return { error: parsed ?? { detail: response.statusText || "Request failed" } };
+    }
+    return parsed?.data ?? parsed;
   },
 });
 
@@ -227,6 +238,13 @@ export const catalogApi = createApi({
     logout: builder.mutation<void, void>({
       query: () => ({ url: "/auth/logout", method: "POST" }),
       invalidatesTags: ["Me"],
+      async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
+        try {
+          await queryFulfilled;
+        } finally {
+          dispatch(catalogApi.util.resetApiState());
+        }
+      },
     }),
     getSuppliers: builder.query<Supplier[], void>({
       query: () => "/catalog/suppliers",

@@ -3,8 +3,8 @@
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
-  ChannelListing,
   useGetListingsQuery,
+  usePublishProductMutation,
   useReconcileListingMutation,
 } from "@/store/catalogApi";
 import { Badge } from "@/components/ui/badge";
@@ -30,12 +30,26 @@ function statusVariant(status: string) {
 }
 
 export default function ListingsPage() {
+  const [hasQueued, setHasQueued] = useState(false);
   const { data: listings = [], isLoading } = useGetListingsQuery(undefined, {
-    pollingInterval: 4000,
+    pollingInterval: hasQueued ? 4000 : 0,
   });
-  const [reconcileListing, { isLoading: reconciling }] = useReconcileListingMutation();
+  const [reconcileListing] = useReconcileListingMutation();
+  const [publishProduct] = usePublishProductMutation();
   const [channelFilter, setChannelFilter] = useState("ALL");
-  const [selected, setSelected] = useState<ChannelListing | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [pendingId, setPendingId] = useState<string | null>(null);
+
+  const selected = useMemo(
+    () => listings.find((l) => l.id === selectedId) ?? null,
+    [listings, selectedId]
+  );
+
+  // Enable polling only while at least one listing is QUEUED
+  const queuedNow = listings.some((l) => l.status === "QUEUED");
+  if (queuedNow !== hasQueued) {
+    setHasQueued(queuedNow);
+  }
 
   const filtered = useMemo(() => {
     if (channelFilter === "ALL") return listings;
@@ -43,11 +57,26 @@ export default function ListingsPage() {
   }, [listings, channelFilter]);
 
   async function handleReconcile(id: string) {
+    setPendingId(id);
     try {
       const res = await reconcileListing(id).unwrap();
       toast.success(`Remote status: ${String(res.remote?.remote_status ?? "ACTIVE")}`);
     } catch {
       toast.error("Failed to reconcile listing");
+    } finally {
+      setPendingId(null);
+    }
+  }
+
+  async function handleRetryPublish(canonicalProductId: string, channel: string, id: string) {
+    setPendingId(id);
+    try {
+      await publishProduct({ id: canonicalProductId, channel }).unwrap();
+      toast.success(`Re-queued publish to ${channel}`);
+    } catch (err: any) {
+      toast.error(err?.data?.detail || "Failed to retry publish");
+    } finally {
+      setPendingId(null);
     }
   }
 
@@ -94,7 +123,7 @@ export default function ListingsPage() {
           description="Approve and publish a canonical product from the Products page."
         />
       ) : (
-        <div className="rounded-lg border bg-card overflow-hidden">
+        <div className="rounded-lg border bg-card overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b bg-muted/50">
@@ -110,7 +139,7 @@ export default function ListingsPage() {
               {filtered.map((l) => (
                 <tr
                   key={l.id}
-                  onClick={() => setSelected(l)}
+                  onClick={() => setSelectedId(l.id)}
                   className="border-b last:border-b-0 hover:bg-muted/30 cursor-pointer"
                 >
                   <td className="px-4 py-3 font-medium">{l.canonical_title}</td>
@@ -125,17 +154,30 @@ export default function ListingsPage() {
                     {l.error_message ?? "—"}
                   </td>
                   <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                    {l.external_listing_id && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={reconciling}
-                        onClick={() => handleReconcile(l.id)}
-                      >
-                        <RefreshCw className="h-3.5 w-3.5 mr-1" />
-                        Reconcile
-                      </Button>
-                    )}
+                    <div className="inline-flex items-center gap-1.5">
+                      {(l.status === "FAILED" || l.status === "VALIDATION_FAILED") && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={pendingId === l.id}
+                          onClick={() => handleRetryPublish(l.canonical_product_id, l.channel, l.id)}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5 mr-1" />
+                          Retry
+                        </Button>
+                      )}
+                      {l.external_listing_id && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={pendingId === l.id}
+                          onClick={() => handleReconcile(l.id)}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5 mr-1" />
+                          Reconcile
+                        </Button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -146,7 +188,7 @@ export default function ListingsPage() {
 
       <Sheet
         open={Boolean(selected)}
-        onClose={() => setSelected(null)}
+        onClose={() => setSelectedId(null)}
         title={selected?.canonical_title ?? ""}
         subtitle={`${selected?.channel ?? ""} · ${selected?.external_listing_id ?? "Pending"}`}
       >

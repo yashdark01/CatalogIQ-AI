@@ -11,6 +11,8 @@ STREAM_KEY = "catalog:imports"
 ENRICH_STREAM_KEY = "catalog:enrich"
 PUBLISH_STREAM_KEY = "catalog:publish"
 DLQ_KEY = "catalog:imports:dlq"
+ENRICH_DLQ_KEY = "catalog:enrich:dlq"
+PUBLISH_DLQ_KEY = "catalog:publish:dlq"
 GROUP_NAME = "import_workers"
 
 
@@ -45,6 +47,7 @@ async def enqueue_enrichment(
     tenant_id: str,
     provider: str | None = None,
     model: str | None = None,
+    attempt: int = 1,
 ) -> str:
     """Push an AI enrichment + matching job onto the Redis Stream."""
     r = await get_redis()
@@ -56,25 +59,31 @@ async def enqueue_enrichment(
             "tenant_id": tenant_id,
             "provider": provider or "",
             "model": model or "",
+            "attempt": str(attempt),
         },
     )
 
 
-async def enqueue_publish(listing_id: str, tenant_id: str) -> str:
+async def enqueue_publish(listing_id: str, tenant_id: str, attempt: int = 1) -> str:
     """Push a marketplace publishing job onto the Redis Stream."""
     r = await get_redis()
     await ensure_consumer_group()
     return await r.xadd(
         PUBLISH_STREAM_KEY,
-        {"listing_id": listing_id, "tenant_id": tenant_id},
+        {"listing_id": listing_id, "tenant_id": tenant_id, "attempt": str(attempt)},
     )
 
 
-async def send_to_dlq(import_id: str, tenant_id: str, error: str) -> str:
+async def send_to_dlq(
+    import_id: str,
+    tenant_id: str,
+    error: str,
+    dlq_key: str = DLQ_KEY,
+) -> str:
     """Record an exhausted job in the dead-letter stream."""
     r = await get_redis()
     return await r.xadd(
-        DLQ_KEY,
+        dlq_key,
         {
             "import_id": import_id,
             "tenant_id": tenant_id,
