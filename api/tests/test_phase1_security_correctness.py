@@ -84,7 +84,7 @@ async def test_ai_evidence_drops_fabricated_value_even_with_valid_source_key():
     fake_output = EnrichmentOutput(
         brand=EvidenceField(value="Anker", source="brand", confidence=0.95),
         model_number=EvidenceField(value="A2667", source="description", confidence=0.9),
-        category_path="Electronics > Chargers",
+        category_path=EvidenceField(value="Electronics > Chargers", source="title", confidence=0.9),
         extracted_attributes={
             "wattage": EvidenceField(value="65W", source="description", confidence=0.95),
             "bluetooth": EvidenceField(value="Bluetooth 5.3", source="description", confidence=0.9),

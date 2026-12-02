@@ -134,7 +134,8 @@ async def enrich_import_job(
 
             brand = norm.get("brand") or (validated_out.get("brand") or {}).get("value")
             model_num = (validated_out.get("model_number") or {}).get("value")
-            category_path = validated_out.get("category_path")
+            cat_raw = validated_out.get("category_path")
+            category_path = cat_raw.get("value") if isinstance(cat_raw, dict) else cat_raw
             merged_attrs = dict(norm.get("attributes") or {})
             for k, v in (validated_out.get("extracted_attributes") or {}).items():
                 if isinstance(v, dict) and v.get("value") is not None:

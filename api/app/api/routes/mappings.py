@@ -6,13 +6,22 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import IMPORT_ALLOWED_ROLES, get_current_user, require_supplier_access
+from app.core.config import settings
 from app.core.db import get_db
-from app.core.storage import get_object_bytes
-from app.models import AuditEvent, ImportJob, ImportMappingRun, SupplierMappingProfile, User
+from app.core.storage import download_to_temp_file, spool_upload_file
+from app.models import (
+    AuditEvent,
+    ImportJob,
+    ImportMappingRun,
+    Supplier,
+    SupplierMappingProfile,
+    User,
+)
 from app.services.mapping.canonical_schema import CANONICAL_SCHEMA, CANONICAL_SCHEMA_VERSION
 from app.services.mapping.engine import detect_schema_drift, generate_mapping_suggestions
 from app.services.mapping.validator import validate_mapping_suggestions
@@ -72,10 +81,21 @@ async def suggest_mappings(
     if supplier_id:
         await require_supplier_access(supplier_id, user, db)
 
-    data: bytes
+    spooled = None
     filename: str
     if file is not None:
-        data = await file.read()
+        try:
+            spooled, byte_size, _ = await spool_upload_file(file, settings.MAX_UPLOAD_BYTES)
+        except ValueError as exc:
+            if str(exc) == "PAYLOAD_TOO_LARGE":
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"File exceeds {settings.MAX_UPLOAD_BYTES} bytes",
+                ) from exc
+            raise
+        if byte_size == 0:
+            spooled.close()
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File is empty")
         filename = file.filename or "upload.csv"
     elif import_id:
         job = (
@@ -88,35 +108,36 @@ async def suggest_mappings(
         if job.supplier_id:
             await require_supplier_access(job.supplier_id, user, db)
             supplier_id = supplier_id or job.supplier_id
-        data = await get_object_bytes(job.source_key)
+        spooled = await download_to_temp_file(job.source_key)
         filename = job.filename
     else:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Provide file or import_id")
 
-    if not data:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File is empty")
-
-    saved_profile = None
-    if use_saved_profile and supplier_id:
-        saved_profile = (
-            await db.execute(
-                select(SupplierMappingProfile)
-                .where(
-                    SupplierMappingProfile.tenant_id == user.tenant_id,
-                    SupplierMappingProfile.supplier_id == supplier_id,
-                    SupplierMappingProfile.is_active.is_(True),
+    try:
+        saved_profile = None
+        if use_saved_profile and supplier_id:
+            saved_profile = (
+                await db.execute(
+                    select(SupplierMappingProfile)
+                    .where(
+                        SupplierMappingProfile.tenant_id == user.tenant_id,
+                        SupplierMappingProfile.supplier_id == supplier_id,
+                        SupplierMappingProfile.is_active.is_(True),
+                    )
+                    .order_by(SupplierMappingProfile.version.desc())
                 )
-                .order_by(SupplierMappingProfile.version.desc())
-            )
-        ).scalar_one_or_none()
+            ).scalar_one_or_none()
 
-    result = await generate_mapping_suggestions(
-        data=data,
-        filename=filename,
-        saved_profile_fields=saved_profile.fields if saved_profile else None,
-        saved_source_schema=saved_profile.source_schema if saved_profile else None,
-        use_llm=use_llm,
-    )
+        result = await generate_mapping_suggestions(
+            data=spooled,
+            filename=filename,
+            saved_profile_fields=saved_profile.fields if saved_profile else None,
+            saved_source_schema=saved_profile.source_schema if saved_profile else None,
+            use_llm=use_llm,
+        )
+    finally:
+        if spooled is not None:
+            spooled.close()
 
     run = ImportMappingRun(
         tenant_id=user.tenant_id,
@@ -218,12 +239,28 @@ async def approve_mapping_run(
     cols = (run.source_schema or {}).get("columns", [])
     collisions = (run.source_schema or {}).get("collisions", [])
     updated, warnings, val_status = validate_mapping_suggestions(run.suggestions, cols, collisions)
-    if val_status == "blocked":
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="; ".join(warnings))
+    invalid_mapped = [
+        s
+        for s in updated
+        if s.get("target_field")
+        and s.get("status") != "rejected"
+        and s.get("validation") == "invalid"
+    ]
+    if val_status == "blocked" or invalid_mapped:
+        detail_parts = list(warnings)
+        if invalid_mapped and not detail_parts:
+            detail_parts = [
+                f"Invalid mapping '{s.get('source_field')}' -> '{s.get('target_field')}'"
+                for s in invalid_mapped
+            ]
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="; ".join(detail_parts) or "Mapping contains blocked or invalid fields",
+        )
 
     fields_map: dict[str, str] = {}
     for s in updated:
-        if s.get("target_field") and s.get("status") != "rejected":
+        if s.get("target_field") and s.get("status") != "rejected" and s.get("validation") != "invalid":
             s["status"] = "approved"
             fields_map[s["target_field"]] = s["source_field"]
 
@@ -235,19 +272,31 @@ async def approve_mapping_run(
 
     saved_profile_id = run.profile_id
     if body.save_profile and run.supplier_id:
-        existing = (
+        # Serialize concurrent profile version creation per supplier
+        await db.execute(
+            select(Supplier.id)
+            .where(Supplier.id == run.supplier_id, Supplier.tenant_id == user.tenant_id)
+            .with_for_update()
+        )
+        max_ver = (
             await db.execute(
-                select(SupplierMappingProfile)
-                .where(
+                select(func.coalesce(func.max(SupplierMappingProfile.version), 0)).where(
                     SupplierMappingProfile.tenant_id == user.tenant_id,
                     SupplierMappingProfile.supplier_id == run.supplier_id,
                 )
-                .order_by(SupplierMappingProfile.version.desc())
             )
-        ).scalars().all()
-        next_ver = (existing[0].version + 1) if existing else 1
-        for prev in existing:
-            prev.is_active = False
+        ).scalar_one()
+        next_ver = int(max_ver) + 1
+        await db.execute(
+            update(SupplierMappingProfile)
+            .where(
+                SupplierMappingProfile.tenant_id == user.tenant_id,
+                SupplierMappingProfile.supplier_id == run.supplier_id,
+                SupplierMappingProfile.is_active.is_(True),
+            )
+            .values(is_active=False)
+        )
+        await db.flush()
         profile = SupplierMappingProfile(
             tenant_id=user.tenant_id,
             supplier_id=run.supplier_id,
@@ -261,7 +310,14 @@ async def approve_mapping_run(
             is_active=True,
         )
         db.add(profile)
-        await db.flush()
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Concurrent mapping profile version conflict; please retry.",
+            ) from exc
         saved_profile_id = profile.id
         run.profile_id = saved_profile_id
 
@@ -301,6 +357,8 @@ async def reject_mapping_run(
     ).scalar_one_or_none()
     if run is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping run not found")
+    if run.supplier_id:
+        await require_supplier_access(run.supplier_id, user, db)
     run.status = "rejected"
     run.reviewed_by = user.id
     run.reviewed_at = datetime.now(timezone.utc)
@@ -330,9 +388,22 @@ async def validate_saved_profile_against_file(
     if profile is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping profile not found")
 
-    from app.services.mapping.profiler import profile_file_bytes
+    from app.services.mapping.profiler import profile_file_stream
 
-    data = await file.read()
-    inc_profile = profile_file_bytes(data, file.filename or "upload.csv")
+    try:
+        spooled, byte_size, _ = await spool_upload_file(file, settings.MAX_UPLOAD_BYTES)
+    except ValueError as exc:
+        if str(exc) == "PAYLOAD_TOO_LARGE":
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File exceeds {settings.MAX_UPLOAD_BYTES} bytes",
+            ) from exc
+        raise
+    try:
+        if byte_size == 0:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File is empty")
+        inc_profile = profile_file_stream(spooled, file.filename or "upload.csv")
+    finally:
+        spooled.close()
     drift = detect_schema_drift(profile.source_schema, inc_profile["columns"])
     return _envelope({"profile_id": profile.id, "schema_drift": drift}, _rid(request))

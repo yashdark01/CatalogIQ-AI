@@ -39,7 +39,7 @@ async def test_graph_enrichment_grounded_and_high_quality():
         output=EnrichmentOutput(
             brand=EvidenceField(value="Acme", source="title", confidence=0.95),
             model_number=EvidenceField(value="AC-900", source="title", confidence=0.92),
-            category_path="Electronics > Kitchen > Kettles",
+            category_path=EvidenceField(value="Electronics > Kitchen > Kettles", source="title", confidence=0.9),
             extracted_attributes={
                 "colour": EvidenceField(value="Black", source="description", confidence=0.9)
             },
@@ -68,7 +68,7 @@ async def test_graph_strips_unsupported_ai_claim():
     fake_llm = _FakeChatModel(
         output=EnrichmentOutput(
             brand=EvidenceField(value="HallucinatedBrand", source="invented_source", confidence=0.99),
-            category_path="Home",
+            category_path=EvidenceField(value="Home", source="invented_source", confidence=0.8),
         )
     )
     res = await run_enrichment(

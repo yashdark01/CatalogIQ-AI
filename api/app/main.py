@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes import ai, auth, catalog, mappings
+from app.core.config import validate_production_settings
 from app.core.db import get_db
 from app.core.storage import ensure_bucket
 
@@ -49,6 +50,7 @@ def _pretty_json(raw: bytes | str, limit: int = 1200) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_production_settings()
     await ensure_bucket()
     yield
 

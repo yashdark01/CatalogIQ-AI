@@ -8,7 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import String, delete, func, select
+from sqlalchemy import String, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,7 +31,7 @@ from app.core.queue import (
 )
 from app.core.redis import get_redis
 from app.core.security import sha256_hex
-from app.core.storage import put_object
+from app.core.storage import put_object, put_object_stream, spool_upload_file
 from app.models import (
     AuditEvent,
     CanonicalProduct,
@@ -218,23 +218,32 @@ async def create_supplier_mapping(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted")
 
     sup_res = await db.execute(
-        select(Supplier).where(Supplier.id == supplier_id, Supplier.tenant_id == user.tenant_id)
+        select(Supplier)
+        .where(Supplier.id == supplier_id, Supplier.tenant_id == user.tenant_id)
+        .with_for_update()
     )
     if sup_res.scalar_one_or_none() is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier not found")
 
-    existing_res = await db.execute(
-        select(SupplierMappingProfile)
+    max_ver = (
+        await db.execute(
+            select(func.coalesce(func.max(SupplierMappingProfile.version), 0)).where(
+                SupplierMappingProfile.tenant_id == user.tenant_id,
+                SupplierMappingProfile.supplier_id == supplier_id,
+            )
+        )
+    ).scalar_one()
+    next_version = int(max_ver) + 1
+    await db.execute(
+        update(SupplierMappingProfile)
         .where(
             SupplierMappingProfile.tenant_id == user.tenant_id,
             SupplierMappingProfile.supplier_id == supplier_id,
+            SupplierMappingProfile.is_active.is_(True),
         )
-        .order_by(SupplierMappingProfile.version.desc())
+        .values(is_active=False)
     )
-    existing = existing_res.scalars().all()
-    next_version = (existing[0].version + 1) if existing else 1
-    for prev in existing:
-        prev.is_active = False
+    await db.flush()
 
     profile = SupplierMappingProfile(
         tenant_id=user.tenant_id,
@@ -244,7 +253,14 @@ async def create_supplier_mapping(
         is_active=True,
     )
     db.add(profile)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent mapping profile version conflict; please retry.",
+        ) from exc
     await db.refresh(profile)
     return _envelope(_mapping_out(profile), _rid(request))
 
@@ -278,19 +294,7 @@ async def create_import(
     if supplier is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Supplier not found")
 
-    # Read file
-    body = await file.read()
-    byte_size = len(body)
-
-    if byte_size == 0:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File is empty")
-    if byte_size > settings.MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File exceeds {settings.MAX_UPLOAD_BYTES} bytes",
-        )
-
-    # Extension check
+    # Extension check before streaming payload
     filename = file.filename or "upload"
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:
@@ -299,29 +303,45 @@ async def create_import(
             detail=f"Extension '{ext}' not allowed. Use one of {sorted(ALLOWED_EXTENSIONS)}",
         )
 
-    checksum = sha256_hex(body)
-    idem_key = idempotency_key or str(uuid.uuid4())
-
-    # Idempotency check
-    existing = await db.execute(
-        select(ImportJob).where(
-            ImportJob.tenant_id == user.tenant_id,
-            ImportJob.idempotency_key == idem_key,
-        )
-    )
-    existing_job = existing.scalar_one_or_none()
-    if existing_job is not None:
-        if existing_job.checksum != checksum:
+    # Stream upload in chunks into SpooledTemporaryFile while computing SHA-256
+    try:
+        spooled, byte_size, checksum = await spool_upload_file(file, settings.MAX_UPLOAD_BYTES)
+    except ValueError as exc:
+        if str(exc) == "PAYLOAD_TOO_LARGE":
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Idempotency key already used with a different file",
-            )
-        return _envelope(_import_out(existing_job), _rid(request))
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File exceeds {settings.MAX_UPLOAD_BYTES} bytes",
+            ) from exc
+        raise
 
-    # Store in MinIO
-    source_key = f"tenants/{user.tenant_id}/suppliers/{supplier_id}/imports/{idem_key}/source"
-    content_type = file.content_type or "application/octet-stream"
-    await put_object(source_key, body, content_type)
+    try:
+        if byte_size == 0:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="File is empty")
+
+        idem_key = idempotency_key or str(uuid.uuid4())
+
+        # Idempotency check
+        existing = await db.execute(
+            select(ImportJob).where(
+                ImportJob.tenant_id == user.tenant_id,
+                ImportJob.idempotency_key == idem_key,
+            )
+        )
+        existing_job = existing.scalar_one_or_none()
+        if existing_job is not None:
+            if existing_job.checksum != checksum:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency key already used with a different file",
+                )
+            return _envelope(_import_out(existing_job), _rid(request))
+
+        # Stream upload to MinIO
+        source_key = f"tenants/{user.tenant_id}/suppliers/{supplier_id}/imports/{idem_key}/source"
+        content_type = file.content_type or "application/octet-stream"
+        await put_object_stream(source_key, spooled, content_type)
+    finally:
+        spooled.close()
 
     # Persist job
     job = ImportJob(

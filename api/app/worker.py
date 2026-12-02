@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.core.config import validate_production_settings
 from app.core.db import AsyncSessionLocal
 from app.core.queue import (
     ENRICH_STREAM_KEY,
@@ -24,7 +25,7 @@ from app.core.queue import (
     send_to_dlq,
 )
 from app.core.redis import get_redis
-from app.core.storage import get_object_bytes
+from app.core.storage import download_to_temp_file
 from app.models import (
     AuditEvent,
     CanonicalProduct,
@@ -35,7 +36,7 @@ from app.models import (
     SupplierOffer,
     SupplierProduct,
 )
-from app.services.parser import FileParseError, read_batches
+from app.services.parser import FileParseError, read_stream_batches
 from app.services.validation import validate_and_normalise_row
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -183,13 +184,14 @@ async def process_import(
                 job.byte_size,
             )
 
+            spooled_file = None
             try:
                 await publish_import_event(
                     import_id,
                     _counts_payload(job, "DOWNLOADING_FILE", f"Downloading {job.filename} from storage…"),
                 )
                 try:
-                    raw_bytes = await get_object_bytes(job.source_key)
+                    spooled_file = await download_to_temp_file(job.source_key)
                 except Exception as exc:
                     raise RetryableError(f"Failed to download source file: {exc}") from exc
 
@@ -199,7 +201,7 @@ async def process_import(
                 )
 
                 batch_num = 0
-                for batch in read_batches(raw_bytes, job.filename, batch_size=BATCH_SIZE):
+                for batch in read_stream_batches(spooled_file, job.filename, batch_size=BATCH_SIZE):
                     if await redis.get(f"cancel:import:{import_id}"):
                         job.status = "CANCELLED"
                         job.completed_at = _now()
@@ -379,6 +381,9 @@ async def process_import(
                         {"error_summary": job.error_summary},
                     ),
                 )
+            finally:
+                if spooled_file is not None:
+                    spooled_file.close()
     finally:
         renew_task.cancel()
         try:
@@ -484,6 +489,7 @@ async def process_publish(
 
 async def run_worker() -> None:
     """Long-running Redis Streams consumer loop."""
+    validate_production_settings()
     consumer_name = f"worker-{uuid.uuid4().hex[:8]}"
     await ensure_consumer_group()
     redis = await get_redis()

@@ -47,7 +47,7 @@ async def test_enrich_import_creates_products_offers_and_reviews(
         output=EnrichmentOutput(
             brand=EvidenceField(value="Acme", source="title", confidence=0.95),
             model_number=EvidenceField(value="ST-200", source="title", confidence=0.9),
-            category_path="Kitchen > Toasters",
+            category_path=EvidenceField(value="Kitchen > Toasters", source="title", confidence=0.9),
             extracted_attributes={},
             warnings=[],
         )
