@@ -46,14 +46,14 @@ The API test suite runs against `catalogue_test` in Postgres alongside Redis and
 # Ensure containers are up
 make up-d
 
-# Run all 91 tests
-cd "/Users/yash/CatalogIQ AI/api" && uv run pytest -v
+# Run all 101 core tests (use localhost in .env for DATABASE_URL, REDIS_URL, S3_ENDPOINT when running on host)
+cd api && uv run pytest -v --ignore=tests/test_ai_eval.py
 
 # Run 3-level AI evaluation (Node, Workflow, Application)
-cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.eval_ai --mode offline
+cd api && uv run python -m app.scripts.eval_ai --mode offline
 
 # Run 5,000-row chunked import benchmark
-cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.benchmark_import
+cd api && uv run python -m app.scripts.benchmark_import
 ```
 
 ### Test Coverage Breakdown (100+ Tests)
@@ -68,7 +68,7 @@ cd "/Users/yash/CatalogIQ AI/api" && uv run python -m app.scripts.benchmark_impo
 - `tests/test_api.py`, `tests/test_worker.py`, `tests/test_multisupplier_catalog.py`, `tests/test_parser.py`, `tests/test_validation.py`, `tests/test_ai_providers.py`, `tests/test_graph.py`, `tests/test_enrich_flow.py`, `tests/test_matching.py`, `tests/test_hitl_review.py`, `tests/test_publishing.py`.
 
 ### CI/CD Pipeline
-GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) runs on pushes (`main`, `feat/**`) and PRs to `main`:
+GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) runs on pushes and PRs to `main`:
 - `api-test`: `pgvector/pgvector:pg16` + Redis 7 services, MinIO container, `compileall`, `uv run pytest -v --ignore=tests/test_ai_eval.py` (LLM evals are excluded from CI and run locally), and `benchmark_import`.
 - `web-check`: `npm install`, `npx tsc --noEmit`, `npm run lint` (configured via `web/.eslintrc.json`), and `npm run build`.
 - `docker-build`: `cp .env.example .env` + `docker compose build`.

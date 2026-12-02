@@ -6,7 +6,7 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 
 ## Key Capabilities
 
-- **Single & Multi-Supplier Ingestion (`/catalog`, `/imports/new`):** Stream `.csv`, `.xlsx`, and `.json` files (up to 20 MB via `SpooledTemporaryFile`) through the **6-Step Horizontal Import & Mapping Wizard** (`Upload -> Preprocessing -> AutoMapping -> Cleanup -> Review -> Submit`) or `/catalog` multi-supplier inspect (`AWAITING_APPROVAL` -> `CREATE` / `SKIP`).
+- **Single & Multi-Supplier Ingestion (`/catalog`, `/imports/new`):** Stream `.csv`, `.xlsx`, and `.json` files (up to 20 MB via `SpooledTemporaryFile`) through the **6-Step Horizontal Import & Mapping Wizard** (`Upload -> Preprocessing -> AutoMapping -> Cleanup -> Review -> Submit`), including multi-supplier detection with bulk `Create All` / `Skip All` and per-supplier `Create` / `Skip` decisions on `/catalog`.
 - **Intelligent Schema Mapping Engine (`/suppliers/[id]/mappings`, `/api/v1/mappings/*`):** Bounded file profiling, header normalisation & collision detection, curated aliases (`product_name -> title`), semantic ranking, timeout-safe LLM fallback, schema drift detection, concurrency-safe versioned supplier profiles, and strict approval validation (blocks invalid/incompatible mappings).
 - **Real-Time Worker & SSE Progress (`/imports/[id]`):** Isolated concurrent Redis Streams consumer loops (`catalog:imports`, `catalog:enrich`, `catalog:publish`) with Redis lease locking, retry backoff, dead-letter queues (`dlq`), live Server-Sent Events (SSE), cancel, retry, rename, cascade delete, and full failed-row CSV export.
 - **Grounded Multi-Provider AI Enrichment:** 4-node LangGraph pipeline (`load_evidence -> extract_and_classify -> validate_output -> calculate_quality`) with `include_raw=True` token accounting, `asyncio.wait_for` timeouts + retries, category evidence validation, and failure-safe caching supporting **Groq** (`openai/gpt-oss-120b` default), **OpenAI**, **Anthropic**, and **Google Gemini**.
@@ -25,7 +25,7 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 | [Intelligent Schema Mapping Engine](docs/INTELLIGENT_SCHEMA_MAPPING_DESIGN.md) | Hybrid rules + semantic + LLM schema mapping & 6-step wizard specification |
 | [System, User Flow, Sequence & Workflow Diagrams](docs/DIAGRAMS.md) | Mermaid diagrams with detailed theory & explanations |
 | [API Reference](docs/API_REFERENCE.md) | Complete specification of all 32 endpoints, payloads, and error codes |
-| [Setup, Testing & Production Readiness](docs/DEPLOYMENT_AND_TESTING.md) | Testing breakdown (73 pytest cases) and production hardening checklist |
+| [Setup, Testing & Production Readiness](docs/DEPLOYMENT_AND_TESTING.md) | Testing breakdown (101 pytest cases) and production hardening checklist |
 
 ---
 
@@ -66,14 +66,18 @@ Review and update `.env` as needed:
 | Variable | Default (`.env.example`) | Notes |
 | :--- | :--- | :--- |
 | `POSTGRES_PASSWORD` | `catalogue` | Postgres password for user `catalogue` |
+| `DATABASE_URL` | `postgresql+asyncpg://catalogue:catalogue@postgres:5432/catalogue` | Use `@postgres:5432` in Docker Compose, or `@localhost:5432` on host |
+| `REDIS_URL` | `redis://redis:6379/0` | Use `redis://redis:6379/0` in Docker Compose, or `redis://localhost:6379/0` on host |
 | `JWT_SECRET` | `change_me_before_production` | Generate a 32+ byte secret: `python -c "import secrets; print(secrets.token_hex(32))"` |
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `minioadmin` / `minioadmin` | MinIO S3 credentials |
-| `S3_ENDPOINT` / `S3_BUCKET` | `http://localhost:9000` / `catalogue` | Overridden inside Docker to `http://minio:9000` |
+| `S3_ENDPOINT` / `S3_BUCKET` | `http://minio:9000` / `catalogue` | Use `http://minio:9000` in Docker Compose, or `http://localhost:9000` on host |
+| `API_INTERNAL_URL` | `http://api:8000` | Internal API URL used by Next.js server-side proxy |
 | `SEED_ADMIN_EMAIL` | `admin@example.com` | Initial admin login email created by `make seed` |
 | `SEED_ADMIN_PASSWORD` | `changeme123` | Initial admin login password created by `make seed` |
 | `MAX_UPLOAD_BYTES` | `20000000` | Max upload file size (20 MB) |
 | `AI_DEFAULT_PROVIDER` | `groq` | Default AI provider (`groq`, `openai`, `anthropic`, `google`) |
 | `AI_DEFAULT_MODEL` | `openai/gpt-oss-120b` | Default AI model |
+| `AI_TIMEOUT_SECONDS` | `300` | Timeout in seconds for AI/LLM requests |
 | `GROQ_API_KEY` | *(empty)* | Required for Groq AI enrichment |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GOOGLE_API_KEY` | *(empty)* | Optional keys if switching AI providers in the UI |
 
@@ -112,7 +116,7 @@ Sign in at `http://localhost:3000/login` using `SEED_ADMIN_EMAIL` and `SEED_ADMI
 
 ## Local Development Mode (Running Services Outside Docker)
 
-If you want hot-reload on the API, Worker, or Frontend while keeping Postgres, Redis, and MinIO in Docker:
+If you want hot-reload on the API, Worker, or Frontend while keeping Postgres, Redis, and MinIO in Docker, update `DATABASE_URL` (`@localhost:5432`), `REDIS_URL` (`redis://localhost:6379/0`), and `S3_ENDPOINT` (`http://localhost:9000`) in `.env`, then run:
 
 ```bash
 # 1. Start infrastructure containers only
@@ -139,7 +143,7 @@ npm run dev
 
 1. **Sign In:** Open `http://localhost:3000/login` and log in with your seeded admin account.
 2. **Ingest Data:**
-   - **Multi-Supplier:** Go to `/catalog`, drop a multi-supplier CSV/XLSX, and approve (`CREATE`) or `SKIP` any newly detected suppliers.
+   - **Multi-Supplier:** Go to `/catalog`, drop a multi-supplier CSV/XLSX/JSON, choose `Create All` / `Skip All` or per-supplier `Create` / `Skip` in Step 2, and complete AutoMapping, Cleanup, Review, and Submit.
    - **Single-Supplier:** Go to `/suppliers`, create a supplier, optionally configure `/suppliers/[id]/mappings`, and upload via `/imports/new`.
 3. **Monitor & Enrich:** Watch live ingestion progress on `/imports/[id]`, then select an AI model (default `groq` / `openai/gpt-oss-120b`) and click **Enrich & Match**.
 4. **Human Review (HITL):** Open `/reviews` to inspect Visual vs. JSON diffs, edit attributes, merge variants, or approve/reject items.
@@ -149,11 +153,11 @@ npm run dev
 
 ## Running Tests
 
-Ensure `postgres`, `redis`, and `minio` are running (`make up-d`), then run the full 73-test `pytest` suite:
+Ensure `postgres`, `redis`, and `minio` are running (`make up-d`) and `.env` points `DATABASE_URL`, `REDIS_URL`, and `S3_ENDPOINT` at `localhost` when running on the host, then run the 101-test `pytest` suite:
 
 ```bash
 make test
-# or: cd api && uv run pytest -v
+# or: cd api && uv run pytest -v --ignore=tests/test_ai_eval.py
 ```
 
 ---
@@ -168,7 +172,7 @@ make test
 | `make restart` | `docker compose up -d` |
 | `make ps` | `docker compose ps` |
 | `make seed` | Seed demo tenant, admin user, and supplier |
-| `make test` | Run `cd api && uv run pytest -v` (73 tests) |
+| `make test` | Run `cd api && uv run pytest -v` (101 core tests + `test_ai_eval.py`) |
 | `make logs` | Tail all container logs |
 | `make logs-worker` | Tail worker logs |
 | `make shell-api` / `shell-worker` / `shell-web` | Open an interactive shell in the container |
