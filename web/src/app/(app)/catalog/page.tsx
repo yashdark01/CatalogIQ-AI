@@ -178,6 +178,11 @@ export default function CatalogPage() {
       next[m.code] = action;
     }
     setDecisions(next);
+    toast.success(
+      action === "CREATE"
+        ? `Marked all ${inspection.missing_suppliers.length} supplier(s) to Create`
+        : `Marked all ${inspection.missing_suppliers.length} supplier(s) to Skip`
+    );
   }
 
   async function handleSaveAutoMapping() {
@@ -240,6 +245,9 @@ export default function CatalogPage() {
   );
   const createCount = Object.values(decisions).filter((d) => d === "CREATE").length;
   const skipCount = Object.values(decisions).filter((d) => d === "SKIP").length;
+  const totalMissing = inspection?.missing_suppliers.length ?? 0;
+  const allCreate = totalMissing > 0 && createCount === totalMissing;
+  const allSkip = totalMissing > 0 && skipCount === totalMissing;
 
   return (
     <div className="max-w-5xl mx-auto w-full flex flex-col gap-6">
@@ -352,10 +360,20 @@ export default function CatalogPage() {
                 </AlertDescription>
               </div>
               <div className="flex gap-1.5 shrink-0">
-                <Button size="sm" variant="outline" onClick={() => setAllDecisions("CREATE")}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={allCreate ? "default" : "outline"}
+                  onClick={() => setAllDecisions("CREATE")}
+                >
                   Create All
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => setAllDecisions("SKIP")}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={allSkip ? "destructive" : "outline"}
+                  onClick={() => setAllDecisions("SKIP")}
+                >
                   Skip All
                 </Button>
               </div>
@@ -384,6 +402,7 @@ export default function CatalogPage() {
                         <TableCell className="py-2.5 text-right">
                           <div className="inline-flex gap-1">
                             <Button
+                              type="button"
                               size="sm"
                               variant={act === "CREATE" ? "default" : "outline"}
                               onClick={() =>
@@ -394,6 +413,7 @@ export default function CatalogPage() {
                               Create
                             </Button>
                             <Button
+                              type="button"
                               size="sm"
                               variant={act === "SKIP" ? "destructive" : "outline"}
                               onClick={() =>
@@ -410,6 +430,15 @@ export default function CatalogPage() {
                   })}
                 </TableBody>
               </Table>
+            </div>
+
+            <div className="flex items-center justify-between">
+              <Button type="button" variant="outline" onClick={() => setStep(1)}>
+                Back
+              </Button>
+              <Button type="button" onClick={() => setStep(3)}>
+                Continue to AutoMapping
+              </Button>
             </div>
 
             <Separator />
@@ -455,10 +484,12 @@ export default function CatalogPage() {
             </div>
 
             <div className="flex justify-between">
-              <Button variant="outline" onClick={() => setStep(1)}>
+              <Button type="button" variant="outline" onClick={() => setStep(1)}>
                 Back
               </Button>
-              <Button onClick={() => setStep(3)}>Continue to AutoMapping</Button>
+              <Button type="button" onClick={() => setStep(3)}>
+                Continue to AutoMapping
+              </Button>
             </div>
           </CardContent>
         </Card>
