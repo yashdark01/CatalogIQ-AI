@@ -10,10 +10,21 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { Building2, Plus } from "lucide-react";
 import Link from "next/link";
+import { useAppSelector } from "@/store/hooks";
 
 export default function SuppliersPage() {
+  const role = useAppSelector((s) => s.auth.user?.role);
+  const canCreateSupplier = role === "tenant_admin" || role === "catalogue_manager";
   const { data: suppliers = [], isLoading } = useGetSuppliersQuery();
   const [createSupplier, { isLoading: creating }] = useCreateSupplierMutation();
   const [name, setName] = useState("");
@@ -38,10 +49,12 @@ export default function SuppliersPage() {
         title="Suppliers"
         description="Manage supplier profiles, column mapping versions, and direct file uploads."
         actions={
-          <Button size="sm" onClick={() => setShowForm((v) => !v)}>
-            <Plus className="h-4 w-4 mr-1.5" />
-            New Supplier
-          </Button>
+          canCreateSupplier ? (
+            <Button size="sm" onClick={() => setShowForm((v) => !v)}>
+              <Plus className="h-4 w-4 mr-1.5" />
+              New Supplier
+            </Button>
+          ) : undefined
         }
       />
 
@@ -92,32 +105,34 @@ export default function SuppliersPage() {
           }
         />
       ) : (
-        <div className="rounded-lg border bg-card overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b bg-muted/50">
-                <th className="text-left px-4 py-3 font-medium">Name</th>
-                <th className="text-left px-4 py-3 font-medium">ID</th>
-                <th className="px-4 py-3" />
-              </tr>
-            </thead>
-            <tbody>
+        <div className="rounded-lg border bg-card overflow-hidden">
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead>Name</TableHead>
+                <TableHead>ID</TableHead>
+                <TableHead />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {suppliers.map((s) => (
-                <tr key={s.id} className="border-b last:border-b-0 hover:bg-muted/30">
-                  <td className="px-4 py-3 font-medium">{s.name}</td>
-                  <td className="px-4 py-3 text-muted-foreground font-mono text-xs">{s.id}</td>
-                  <td className="px-4 py-3 text-right flex justify-end gap-2">
-                    <Link href={`/suppliers/${s.id}/mappings`}>
-                      <Button size="sm" variant="ghost">Mappings</Button>
-                    </Link>
-                    <Link href={`/imports/new?supplier_id=${s.id}`}>
-                      <Button size="sm" variant="outline">Upload</Button>
-                    </Link>
-                  </td>
-                </tr>
+                <TableRow key={s.id}>
+                  <TableCell className="font-medium">{s.name}</TableCell>
+                  <TableCell className="text-muted-foreground font-mono text-xs">{s.id}</TableCell>
+                  <TableCell className="text-right">
+                    <div className="flex justify-end gap-2">
+                      <Link href={`/suppliers/${s.id}/mappings`}>
+                        <Button size="sm" variant="ghost">Mappings</Button>
+                      </Link>
+                      <Link href={`/imports/new?supplier_id=${s.id}`}>
+                        <Button size="sm" variant="outline">Upload</Button>
+                      </Link>
+                    </div>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
     </div>

@@ -9,8 +9,9 @@ RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-f
 FROM node:20-alpine AS builder
 WORKDIR /app
 
-ARG API_INTERNAL_URL=http://api:8000
-ENV NEXT_PUBLIC_API_URL=""
+ARG API_INTERNAL_URL
+ARG NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 ENV API_INTERNAL_URL=${API_INTERNAL_URL}
 
 COPY --from=deps /app/node_modules ./node_modules

@@ -29,10 +29,17 @@ def load_eval_dataset(path: Path | None = None) -> list[dict[str, Any]]:
 
 
 def _make_mock_llm(mock_dict: dict[str, Any]) -> BaseChatModel:
+    raw_cat = mock_dict.get("category_path")
+    if isinstance(raw_cat, dict):
+        cat_field = EvidenceField(**raw_cat)
+    elif isinstance(raw_cat, str) and raw_cat.strip():
+        cat_field = EvidenceField(value=raw_cat, source="title", confidence=0.9)
+    else:
+        cat_field = None
     out = EnrichmentOutput(
         brand=EvidenceField(**mock_dict["brand"]) if mock_dict.get("brand") else None,
         model_number=EvidenceField(**mock_dict["model_number"]) if mock_dict.get("model_number") else None,
-        category_path=mock_dict.get("category_path"),
+        category_path=cat_field,
         extracted_attributes={
             k: EvidenceField(**v) for k, v in (mock_dict.get("extracted_attributes") or {}).items()
         },

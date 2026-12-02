@@ -1,4 +1,4 @@
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import { BaseQueryFn, FetchArgs, FetchBaseQueryError, createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 
 export interface User {
   id: string;
@@ -195,21 +195,42 @@ export interface DashboardStats {
   published_listings: number;
 }
 
-const baseQuery = fetchBaseQuery({
+const rawBaseQuery = fetchBaseQuery({
   baseUrl: "/api/v1",
   credentials: "include",
   responseHandler: async (response) => {
-    const json = await response.json();
-    if (!response.ok) {
-      return { error: json };
+    if (response.status === 204) return null;
+    const text = await response.text();
+    if (!text) return null;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { detail: text };
     }
-    return json.data;
   },
 });
+
+const baseQuery: BaseQueryFn<string | FetchArgs, unknown, FetchBaseQueryError> = async (
+  args,
+  api,
+  extraOptions
+) => {
+  const result = await rawBaseQuery(args, api, extraOptions);
+  if (result.error) {
+    return result;
+  }
+  const payload = result.data as any;
+  if (payload && typeof payload === "object" && "data" in payload) {
+    return { data: payload.data };
+  }
+  return result;
+};
 
 export const catalogApi = createApi({
   reducerPath: "catalogApi",
   baseQuery,
+  refetchOnFocus: true,
+  refetchOnReconnect: true,
   tagTypes: ["Supplier", "ImportJob", "Me", "Product", "Review", "Listing", "Audit"],
   endpoints: (builder) => ({
     getMe: builder.query<User, void>({
@@ -227,6 +248,13 @@ export const catalogApi = createApi({
     logout: builder.mutation<void, void>({
       query: () => ({ url: "/auth/logout", method: "POST" }),
       invalidatesTags: ["Me"],
+      async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
+        try {
+          await queryFulfilled;
+        } finally {
+          dispatch(catalogApi.util.resetApiState());
+        }
+      },
     }),
     getSuppliers: builder.query<Supplier[], void>({
       query: () => "/catalog/suppliers",
@@ -325,7 +353,12 @@ export const catalogApi = createApi({
         method: "POST",
         body: { provider, model },
       }),
-      invalidatesTags: ["Product", "Review"],
+      invalidatesTags: (_result, _err, { id }) => [
+        "Product",
+        "Review",
+        "ImportJob",
+        { type: "ImportJob", id },
+      ],
     }),
     getProducts: builder.query<CanonicalProduct[], void>({
       query: () => "/catalog/products",
@@ -380,7 +413,7 @@ export const catalogApi = createApi({
         method: "POST",
         body: { channel },
       }),
-      invalidatesTags: ["Listing", "Audit"],
+      invalidatesTags: ["Listing", "Product", "Audit"],
     }),
     getListings: builder.query<ChannelListing[], void>({
       query: () => "/catalog/listings",
@@ -394,7 +427,7 @@ export const catalogApi = createApi({
         url: `/catalog/listings/${id}/reconcile`,
         method: "POST",
       }),
-      invalidatesTags: ["Listing"],
+      invalidatesTags: ["Listing", "Audit"],
     }),
     getDashboard: builder.query<DashboardStats, void>({
       query: () => "/catalog/dashboard",

@@ -15,11 +15,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.config import validate_production_settings
 from app.core.db import AsyncSessionLocal
 from app.core.queue import (
+    ENRICH_DLQ_KEY,
     ENRICH_STREAM_KEY,
     GROUP_NAME,
+    PUBLISH_DLQ_KEY,
     PUBLISH_STREAM_KEY,
     STREAM_KEY,
+    enqueue_enrichment,
     enqueue_import,
+    enqueue_publish,
     ensure_consumer_group,
     publish_import_event,
     send_to_dlq,
@@ -487,24 +491,15 @@ async def process_publish(
         )
 
 
-async def run_worker() -> None:
-    """Long-running Redis Streams consumer loop."""
-    validate_production_settings()
-    consumer_name = f"worker-{uuid.uuid4().hex[:8]}"
-    await ensure_consumer_group()
+async def _consume_publishes(consumer_name: str) -> None:
     redis = await get_redis()
-    recovered = await recover_stale_jobs()
-    if recovered:
-        logger.info("Recovered %d stale PROCESSING import job(s).", recovered)
-    logger.info("Worker %s listening on stream '%s'…", consumer_name, STREAM_KEY)
-
     while True:
         try:
             try:
                 messages = await redis.xreadgroup(
                     GROUP_NAME,
-                    consumer_name,
-                    {STREAM_KEY: ">", ENRICH_STREAM_KEY: ">", PUBLISH_STREAM_KEY: ">"},
+                    f"{consumer_name}-pub",
+                    {PUBLISH_STREAM_KEY: ">"},
                     count=1,
                     block=2000,
                 )
@@ -512,30 +507,72 @@ async def run_worker() -> None:
                 continue
             if not messages:
                 continue
+            for _stream_name, entries in messages:
+                for msg_id, fields in entries:
+                    listing_id = fields.get("listing_id", "")
+                    tenant_id = fields.get("tenant_id", "")
+                    attempt = int(fields.get("attempt", "1"))
+                    try:
+                        await process_publish(listing_id)
+                        await redis.xack(PUBLISH_STREAM_KEY, GROUP_NAME, msg_id)
+                    except Exception as exc:
+                        await redis.xack(PUBLISH_STREAM_KEY, GROUP_NAME, msg_id)
+                        if attempt < MAX_RETRIES:
+                            await asyncio.sleep(2**attempt)
+                            await enqueue_publish(listing_id, tenant_id, attempt=attempt + 1)
+                        else:
+                            logger.error("Publish %s exhausted retries; sending to DLQ.", listing_id)
+                            await send_to_dlq(listing_id, tenant_id, str(exc), dlq_key=PUBLISH_DLQ_KEY)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Publish loop error; sleeping 2s…")
+            await asyncio.sleep(2)
 
-            for stream_name, entries in messages:
-                if stream_name == PUBLISH_STREAM_KEY:
-                    for msg_id, fields in entries:
-                        listing_id = fields.get("listing_id", "")
-                        try:
-                            await process_publish(listing_id)
-                        except Exception as exc:
-                            logger.exception("Publish failed for %s: %s", listing_id, exc)
-                        finally:
-                            await redis.xack(PUBLISH_STREAM_KEY, GROUP_NAME, msg_id)
-                    continue
 
-                if stream_name == ENRICH_STREAM_KEY:
-                    from app.services.enrichment_service import enrich_import_job
+async def _consume_enrichments(consumer_name: str) -> None:
+    from app.services.enrichment_service import enrich_import_job
 
-                    for msg_id, fields in entries:
-                        import_id = fields.get("import_id", "")
-                        prov = fields.get("provider") or None
-                        mod = fields.get("model") or None
-                        try:
-                            await enrich_import_job(import_id, provider=prov, model=mod)
-                        except Exception as exc:
-                            logger.exception("Enrichment failed for %s: %s", import_id, exc)
+    redis = await get_redis()
+    while True:
+        try:
+            try:
+                messages = await redis.xreadgroup(
+                    GROUP_NAME,
+                    f"{consumer_name}-enrich",
+                    {ENRICH_STREAM_KEY: ">"},
+                    count=1,
+                    block=2000,
+                )
+            except RedisTimeoutError:
+                continue
+            if not messages:
+                continue
+            for _stream_name, entries in messages:
+                for msg_id, fields in entries:
+                    import_id = fields.get("import_id", "")
+                    tenant_id = fields.get("tenant_id", "")
+                    prov = fields.get("provider") or None
+                    mod = fields.get("model") or None
+                    attempt = int(fields.get("attempt", "1"))
+                    lease_key = f"lease:enrich:{import_id}"
+                    lease_token = uuid.uuid4().hex
+                    acquired = await redis.set(lease_key, lease_token, nx=True, ex=LEASE_TTL_SECONDS * 2)
+                    if not acquired:
+                        await redis.xack(ENRICH_STREAM_KEY, GROUP_NAME, msg_id)
+                        continue
+                    try:
+                        await enrich_import_job(import_id, provider=prov, model=mod)
+                        await redis.xack(ENRICH_STREAM_KEY, GROUP_NAME, msg_id)
+                    except Exception as exc:
+                        await redis.xack(ENRICH_STREAM_KEY, GROUP_NAME, msg_id)
+                        if attempt < MAX_RETRIES:
+                            logger.warning("Retrying enrichment %s (attempt %d/%d): %s", import_id, attempt + 1, MAX_RETRIES, exc)
+                            await asyncio.sleep(2**attempt)
+                            await enqueue_enrichment(import_id, tenant_id, provider=prov, model=mod, attempt=attempt + 1)
+                        else:
+                            logger.exception("Enrichment failed permanently for %s: %s", import_id, exc)
+                            await send_to_dlq(import_id, tenant_id, str(exc), dlq_key=ENRICH_DLQ_KEY)
                             await publish_import_event(
                                 import_id,
                                 {
@@ -544,10 +581,33 @@ async def run_worker() -> None:
                                     "message": f"AI enrichment error: {exc}",
                                 },
                             )
-                        finally:
-                            await redis.xack(ENRICH_STREAM_KEY, GROUP_NAME, msg_id)
-                    continue
+                    finally:
+                        await redis.eval(_LUA_RELEASE_LEASE, 1, lease_key, lease_token)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Enrichment loop error; sleeping 2s…")
+            await asyncio.sleep(2)
 
+
+async def _consume_imports(consumer_name: str) -> None:
+    redis = await get_redis()
+    while True:
+        try:
+            try:
+                messages = await redis.xreadgroup(
+                    GROUP_NAME,
+                    consumer_name,
+                    {STREAM_KEY: ">"},
+                    count=1,
+                    block=2000,
+                )
+            except RedisTimeoutError:
+                continue
+            if not messages:
+                continue
+
+            for _stream_name, entries in messages:
                 for msg_id, fields in entries:
                     import_id = fields.get("import_id", "")
                     tenant_id = fields.get("tenant_id", "")
@@ -596,6 +656,23 @@ async def run_worker() -> None:
         except Exception:
             logger.exception("Worker loop error; sleeping 2s…")
             await asyncio.sleep(2)
+
+
+async def run_worker() -> None:
+    """Long-running Redis Streams consumer loop with isolated stream workers."""
+    validate_production_settings()
+    consumer_name = f"worker-{uuid.uuid4().hex[:8]}"
+    await ensure_consumer_group()
+    recovered = await recover_stale_jobs()
+    if recovered:
+        logger.info("Recovered %d stale PROCESSING import job(s).", recovered)
+    logger.info("Worker %s listening on streams '%s', '%s', '%s'…", consumer_name, STREAM_KEY, ENRICH_STREAM_KEY, PUBLISH_STREAM_KEY)
+
+    await asyncio.gather(
+        _consume_imports(consumer_name),
+        _consume_enrichments(consumer_name),
+        _consume_publishes(consumer_name),
+    )
 
 
 if __name__ == "__main__":

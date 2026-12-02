@@ -26,8 +26,15 @@ export default function LoginPage() {
       const user = await login({ email, password }).unwrap();
       dispatch(setUser(user));
       router.push("/dashboard");
-    } catch {
-      toast.error("Invalid credentials. Please try again.");
+    } catch (err: any) {
+      const detail = err?.data?.detail;
+      if (detail) {
+        toast.error(String(detail));
+      } else if (err?.status === "FETCH_ERROR") {
+        toast.error("Unable to reach server. Please check your connection.");
+      } else {
+        toast.error("Invalid credentials. Please try again.");
+      }
     }
   }
 
@@ -119,14 +126,16 @@ export default function LoginPage() {
                     autoComplete="current-password"
                     className="pr-10"
                   />
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon"
                     onClick={() => setShowPw((v) => !v)}
-                    className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground"
+                    className="absolute right-1 top-1 h-8 w-8 text-muted-foreground hover:text-foreground"
                     aria-label={showPw ? "Hide password" : "Show password"}
                   >
                     {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
+                  </Button>
                 </div>
               </div>
               <Button type="submit" disabled={isLoading} className="w-full mt-1">

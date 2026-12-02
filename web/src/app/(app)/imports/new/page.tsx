@@ -14,10 +14,26 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { ImportStepper } from "@/components/ui/import-stepper";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageHeader } from "@/components/ui/page-header";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { AlertTriangle, CheckCircle2, Info, Sparkles, Upload } from "lucide-react";
 
 const ALLOWED = [".csv", ".xlsx", ".json"];
@@ -39,6 +55,7 @@ function NewImportContent() {
   const [saveProfile, setSaveProfile] = useState(true);
   const [profileName, setProfileName] = useState("Default Profile");
   const [mappingRun, setMappingRun] = useState<any | null>(null);
+  const [approvedRunId, setApprovedRunId] = useState<string | null>(null);
   const [editableMappings, setEditableMappings] = useState<any[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -86,6 +103,7 @@ function NewImportContent() {
       }).unwrap();
       setMappingRun(res);
       setEditableMappings(res.mappings || []);
+      setApprovedRunId(null);
       setStep(4);
     } catch (err: any) {
       toast.error(err?.data?.detail || "Failed to validate mappings");
@@ -95,11 +113,14 @@ function NewImportContent() {
   async function handleFinalSubmit() {
     if (!mappingRun || !file || !supplierId) return;
     try {
-      await approveMappingRun({
-        id: mappingRun.mapping_run_id,
-        save_profile: saveProfile,
-        profile_name: profileName.trim() || "Default Profile",
-      }).unwrap();
+      if (approvedRunId !== mappingRun.mapping_run_id) {
+        await approveMappingRun({
+          id: mappingRun.mapping_run_id,
+          save_profile: saveProfile,
+          profile_name: profileName.trim() || "Default Profile",
+        }).unwrap();
+        setApprovedRunId(mappingRun.mapping_run_id);
+      }
 
       const form = new FormData();
       form.append("supplier_id", supplierId);
@@ -156,20 +177,18 @@ function NewImportContent() {
             <form onSubmit={handleAnalyzeUpload} className="flex flex-col gap-5">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="supplier">Supplier</Label>
-                <select
-                  id="supplier"
-                  value={supplierId}
-                  onChange={(e) => setSupplierId(e.target.value)}
-                  required
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-                >
-                  <option value="">Select a supplier…</option>
-                  {suppliers.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
+                <Select value={supplierId} onValueChange={setSupplierId}>
+                  <SelectTrigger id="supplier" aria-label="Supplier" className="h-10">
+                    <SelectValue placeholder="Select a supplier…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {suppliers.map((s) => (
+                      <SelectItem key={s.id} value={s.id}>
+                        {s.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
 
               <div className="flex flex-col gap-1.5">
@@ -200,10 +219,9 @@ function NewImportContent() {
               </div>
 
               <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={useLlm}
-                  onChange={(e) => setUseLlm(e.target.checked)}
+                  onCheckedChange={(checked) => setUseLlm(Boolean(checked))}
                 />
                 Use AI LLM fallback for unresolved or unfamiliar column headers
               </label>
@@ -239,37 +257,39 @@ function NewImportContent() {
                 </div>
               </div>
             )}
-            <div className="rounded-lg border bg-card overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b bg-muted/50">
-                    <th className="text-left px-3 py-2.5 font-medium">Source Header</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Normalised</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Inferred Type</th>
-                    <th className="text-right px-3 py-2.5 font-medium">Null %</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Sample Values</th>
-                  </tr>
-                </thead>
-                <tbody>
+            <div className="rounded-lg border bg-card overflow-hidden">
+              <Table className="text-xs">
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="px-3">Source Header</TableHead>
+                    <TableHead className="px-3">Normalised</TableHead>
+                    <TableHead className="px-3">Inferred Type</TableHead>
+                    <TableHead className="px-3 text-right">Null %</TableHead>
+                    <TableHead className="px-3">Sample Values</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {profileCols.map((c) => (
-                    <tr key={c.source_field} className="border-b last:border-b-0">
-                      <td className="px-3 py-2 font-mono font-medium">{c.source_field}</td>
-                      <td className="px-3 py-2 font-mono text-muted-foreground">
+                    <TableRow key={c.source_field}>
+                      <TableCell className="px-3 py-2 font-mono font-medium">
+                        {c.source_field}
+                      </TableCell>
+                      <TableCell className="px-3 py-2 font-mono text-muted-foreground">
                         {c.normalised_field}
-                      </td>
-                      <td className="px-3 py-2">
+                      </TableCell>
+                      <TableCell className="px-3 py-2">
                         <Badge variant="outline">{c.inferred_type}</Badge>
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono">
+                      </TableCell>
+                      <TableCell className="px-3 py-2 text-right font-mono">
                         {Math.round((c.null_ratio || 0) * 100)}%
-                      </td>
-                      <td className="px-3 py-2 text-muted-foreground truncate max-w-xs">
+                      </TableCell>
+                      <TableCell className="px-3 py-2 text-muted-foreground truncate max-w-xs">
                         {(c.sample_values || []).slice(0, 3).join(" · ") || "—"}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
             <div className="flex justify-between">
               <Button variant="outline" onClick={() => setStep(1)}>
@@ -291,27 +311,34 @@ function NewImportContent() {
             </p>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="rounded-lg border bg-card overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b bg-muted/50">
-                    <th className="text-left px-3 py-2.5 font-medium">Source Field</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Target Canonical Field</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Method</th>
-                    <th className="text-right px-3 py-2.5 font-medium">Confidence</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Validation</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Reason</th>
-                  </tr>
-                </thead>
-                <tbody>
+            <div className="rounded-lg border bg-card overflow-hidden">
+              <Table className="text-xs">
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="px-3">Source Field</TableHead>
+                    <TableHead className="px-3">Target Canonical Field</TableHead>
+                    <TableHead className="px-3">Method</TableHead>
+                    <TableHead className="px-3 text-right">Confidence</TableHead>
+                    <TableHead className="px-3">Validation</TableHead>
+                    <TableHead className="px-3">Reason</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {editableMappings.map((m, idx) => (
-                    <tr key={m.source_field} className="border-b last:border-b-0">
-                      <td className="px-3 py-2 font-mono font-medium">{m.source_field}</td>
-                      <td className="px-3 py-2">
-                        <select
-                          value={m.status === "rejected" ? "__IGNORE__" : m.target_field || ""}
-                          onChange={(e) => {
-                            const val = e.target.value;
+                    <TableRow key={m.source_field}>
+                      <TableCell className="px-3 py-2 font-mono font-medium">
+                        {m.source_field}
+                      </TableCell>
+                      <TableCell className="px-3 py-2">
+                        <Select
+                          value={
+                            m.status === "rejected"
+                              ? "__IGNORE__"
+                              : m.target_field || "__UNMAPPED__"
+                          }
+                          onValueChange={(rawVal) => {
+                            const val = rawVal === "__UNMAPPED__" ? "" : rawVal;
+                            setApprovedRunId(null);
                             setEditableMappings((prev) =>
                               prev.map((row, i) =>
                                 i !== idx
@@ -327,24 +354,33 @@ function NewImportContent() {
                               )
                             );
                           }}
-                          className="h-8 rounded border bg-background px-2 text-xs"
                         >
-                          <option value="">Unmapped (keep in attributes)</option>
-                          <option value="__IGNORE__">Ignore column</option>
-                          {canonicalFields.map((cf) => (
-                            <option key={cf.name} value={cf.name}>
-                              {cf.name} {cf.required ? "*" : ""} ({cf.type})
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="px-3 py-2">
+                          <SelectTrigger
+                            aria-label={`Target canonical field for ${m.source_field}`}
+                            className="h-8 w-[240px] text-xs"
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="__UNMAPPED__">
+                              Unmapped (keep in attributes)
+                            </SelectItem>
+                            <SelectItem value="__IGNORE__">Ignore column</SelectItem>
+                            {canonicalFields.map((cf) => (
+                              <SelectItem key={cf.name} value={cf.name}>
+                                {cf.name} {cf.required ? "*" : ""} ({cf.type})
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </TableCell>
+                      <TableCell className="px-3 py-2">
                         <Badge variant="outline">{m.method}</Badge>
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono">
+                      </TableCell>
+                      <TableCell className="px-3 py-2 text-right font-mono">
                         {Math.round((m.confidence || 0) * 100)}%
-                      </td>
-                      <td className="px-3 py-2">
+                      </TableCell>
+                      <TableCell className="px-3 py-2">
                         <Badge
                           variant={
                             m.validation === "invalid"
@@ -356,12 +392,14 @@ function NewImportContent() {
                         >
                           {m.validation}
                         </Badge>
-                      </td>
-                      <td className="px-3 py-2 text-muted-foreground max-w-xs">{m.reason}</td>
-                    </tr>
+                      </TableCell>
+                      <TableCell className="px-3 py-2 text-muted-foreground max-w-xs">
+                        {m.reason}
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
             <div className="flex justify-between">
               <Button variant="outline" onClick={() => setStep(2)}>
@@ -401,29 +439,29 @@ function NewImportContent() {
               </div>
             )}
 
-            <div className="rounded-lg border bg-card overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b bg-muted/50">
+            <div className="rounded-lg border bg-card overflow-hidden">
+              <Table className="text-xs">
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
                     {activeMappingPairs.map((m) => (
-                      <th key={m.target_field} className="text-left px-3 py-2 font-mono font-medium">
+                      <TableHead key={m.target_field} className="px-3 font-mono">
                         {m.target_field}
-                      </th>
+                      </TableHead>
                     ))}
-                  </tr>
-                </thead>
-                <tbody>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {sampleRows.slice(0, 5).map((row, rIdx) => (
-                    <tr key={rIdx} className="border-b last:border-b-0">
+                    <TableRow key={rIdx}>
                       {activeMappingPairs.map((m) => (
-                        <td key={m.target_field} className="px-3 py-2 truncate max-w-[180px]">
+                        <TableCell key={m.target_field} className="px-3 py-2 truncate max-w-[180px]">
                           {String(row[m.source_field] ?? "—")}
-                        </td>
+                        </TableCell>
                       ))}
-                    </tr>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
 
             <div className="flex justify-between">
@@ -462,10 +500,9 @@ function NewImportContent() {
 
             <div className="rounded-lg border p-3 space-y-3 bg-muted/20">
               <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={saveProfile}
-                  onChange={(e) => setSaveProfile(e.target.checked)}
+                  onCheckedChange={(checked) => setSaveProfile(Boolean(checked))}
                 />
                 Save approved mappings as a versioned Supplier Mapping Profile
               </label>

@@ -8,12 +8,13 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes import ai, auth, catalog, mappings
-from app.core.config import validate_production_settings
+from app.core.config import settings, validate_production_settings
 from app.core.db import get_db
+from app.core.metrics import CONTENT_TYPE_LATEST, generate_latest
 from app.core.storage import ensure_bucket
 
 logging.basicConfig(
@@ -77,7 +78,8 @@ async def request_id_middleware(request: Request, call_next):
 
     req_preview = ""
     ct = request.headers.get("content-type", "")
-    if "application/json" in ct:
+    is_prod = settings.ENV.lower() == "production"
+    if not is_prod and "application/json" in ct:
         body_bytes = await request.body()
         req_preview = _pretty_json(body_bytes)
 
@@ -98,7 +100,7 @@ async def request_id_middleware(request: Request, call_next):
         return response
 
     resp_preview = ""
-    if "application/json" in resp_ct and hasattr(response, "body_iterator"):
+    if not is_prod and "application/json" in resp_ct and hasattr(response, "body_iterator"):
         chunks = [chunk async for chunk in response.body_iterator]
         resp_bytes = b"".join(chunks)
         resp_preview = _pretty_json(resp_bytes)
@@ -125,9 +127,11 @@ async def request_id_middleware(request: Request, call_next):
 @app.exception_handler(Exception)
 async def generic_exception_handler(request: Request, exc: Exception):
     request_id = request.headers.get("X-Request-Id", "")
+    http_logger.exception("Unhandled exception [req=%s]: %s", request_id[:8], exc)
+    err_msg = "Internal server error" if settings.ENV.lower() == "production" else str(exc)
     return JSONResponse(
         status_code=500,
-        content={"error": str(exc), "request_id": request_id},
+        content={"error": err_msg, "request_id": request_id},
     )
 
 
@@ -203,11 +207,29 @@ async def metrics(request: Request, db: AsyncSession = Depends(get_db)):
         )
     ).scalar_one()
 
+    from app.core.queue import DLQ_KEY, ENRICH_DLQ_KEY, PUBLISH_DLQ_KEY
+    from app.core.redis import get_redis
+
+    dlq_depths: dict[str, int] = {}
+    try:
+        r = await get_redis()
+        for k in (DLQ_KEY, ENRICH_DLQ_KEY, PUBLISH_DLQ_KEY):
+            dlq_depths[k] = int(await r.xlen(k))
+    except Exception:
+        dlq_depths = {}
+
     return {
         "data": {
             "imports_by_status": imports_by_status,
             "pending_reviews": int(pending_reviews),
             "published_listings": int(published_listings),
+            "dlq_depths": dlq_depths,
         },
         "request_id": request.headers.get("X-Request-Id", ""),
     }
+
+
+@app.get("/metrics/prometheus")
+async def prometheus_metrics():
+    """Prometheus text-format metrics endpoint for scraping."""
+    return PlainTextResponse(content=generate_latest().decode("utf-8"), media_type=CONTENT_TYPE_LATEST)

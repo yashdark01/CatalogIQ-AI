@@ -1,6 +1,7 @@
 """Service orchestrating AI enrichment, deduplication, canonical creation, and review routing."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -13,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.ai.embeddings import embed_product_text
 from app.ai.graph import PROMPT_VERSION, SCHEMA_VERSION, route_product, run_enrichment
 from app.ai.providers import resolve_provider_and_model
 from app.core.db import AsyncSessionLocal
@@ -86,12 +88,15 @@ async def enrich_import_job(
             },
         )
 
-        for idx, sp in enumerate(products, start=1):
+        # Pre-check cache and fan out uncached LangGraph LLM calls with bounded concurrency
+        sem = asyncio.Semaphore(5)
+        cached_results: dict[str, dict[str, Any]] = {}
+        uncached_inputs: list[tuple[SupplierProduct, str, dict[str, Any], dict[str, Any]]] = []
+
+        for sp in products:
             norm = sp.normalized_data or {}
             raw = sp.raw_data or {}
             in_hash = _input_hash(raw, norm)
-
-            # Reuse cached enrichment_run if identical input & model
             cached_res = await db.execute(
                 select(EnrichmentRun)
                 .where(
@@ -103,28 +108,56 @@ async def enrich_import_job(
                 .limit(1)
             )
             cached = cached_res.scalar_one_or_none()
-
             if cached is not None:
-                enrich_result = cached.output
+                cached_results[sp.id] = cached.output
             else:
-                enrich_result = await run_enrichment(
+                uncached_inputs.append((sp, in_hash, raw, norm))
+
+        async def _run_one(sp_id: str, raw: dict[str, Any], norm: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            async with sem:
+                res = await run_enrichment(
                     raw_data=raw,
                     normalized_data=norm,
                     provider=prov,
                     model=mod,
                     llm=llm,
                 )
-                run = EnrichmentRun(
-                    tenant_id=job.tenant_id,
-                    supplier_product_id=sp.id,
-                    model_name=model_id,
-                    prompt_version=PROMPT_VERSION,
-                    schema_version=SCHEMA_VERSION,
-                    input_hash=in_hash,
-                    output=enrich_result,
-                    status="COMPLETED",
+                return sp_id, res
+
+        if uncached_inputs:
+            fresh_pairs = await asyncio.gather(
+                *[_run_one(sp.id, raw, norm) for sp, _h, raw, norm in uncached_inputs]
+            )
+            fresh_map = dict(fresh_pairs)
+        else:
+            fresh_map = {}
+
+        uncached_hashes = {sp.id: h for sp, h, _r, _n in uncached_inputs}
+
+        for idx, sp in enumerate(products, start=1):
+            norm = sp.normalized_data or {}
+            raw = sp.raw_data or {}
+            offer_supplier_id = sp.supplier_id or job.supplier_id
+            if offer_supplier_id is None:
+                continue
+
+            if sp.id in cached_results:
+                enrich_result = cached_results[sp.id]
+            else:
+                enrich_result = fresh_map[sp.id]
+                run_status = "FAILED" if enrich_result.get("llm_error") else "COMPLETED"
+                db.add(
+                    EnrichmentRun(
+                        tenant_id=job.tenant_id,
+                        supplier_product_id=sp.id,
+                        model_name=model_id,
+                        prompt_version=PROMPT_VERSION,
+                        schema_version=SCHEMA_VERSION,
+                        input_hash=uncached_hashes[sp.id],
+                        output=enrich_result,
+                        status=run_status,
+                    )
                 )
-                db.add(run)
 
             stats["enriched"] += 1
             validated_out = enrich_result.get("validated_output") or {}
@@ -171,42 +204,60 @@ async def enrich_import_job(
                 row_status=sp.status,
             )
 
+            # Check if SupplierOffer already links a canonical product (idempotent re-enrich)
+            existing_offer = (
+                await db.execute(
+                    select(SupplierOffer).where(
+                        SupplierOffer.supplier_id == offer_supplier_id,
+                        SupplierOffer.supplier_product_id == sp.id,
+                    )
+                )
+            ).scalar_one_or_none()
+
             canonical_id: str | None = None
             if match_decision == "AUTO_MATCH" and cand_id is not None:
                 canonical_id = cand_id
                 stats["matched"] += 1
             elif match_decision == "NEW_PRODUCT":
-                canon = CanonicalProduct(
-                    tenant_id=job.tenant_id,
-                    canonical_title=norm.get("title") or sp.supplier_sku or "Untitled",
-                    brand=brand,
-                    model=model_num,
-                    description=norm.get("description"),
-                    category_path=category_path,
-                    attributes=merged_attrs,
-                    quality_score=quality_score,
-                    status=policy_status,
-                )
-                db.add(canon)
-                await db.flush()
-                canonical_id = canon.id
-                stats["created"] += 1
-
-                if norm.get("barcode"):
-                    id_stmt = pg_insert(ProductIdentifier).values(
-                        id=str(__import__("uuid").uuid4()),
+                if existing_offer is not None and existing_offer.canonical_product_id is not None:
+                    canonical_id = existing_offer.canonical_product_id
+                else:
+                    canon_title = norm.get("title") or sp.supplier_sku or "Untitled"
+                    canon_vec = await embed_product_text(
+                        canon_title,
+                        brand=brand,
+                        model=model_num,
+                        attributes=merged_attrs,
+                    )
+                    canon = CanonicalProduct(
                         tenant_id=job.tenant_id,
-                        canonical_product_id=canon.id,
-                        identifier_type="BARCODE",
-                        identifier_value=str(norm["barcode"]),
-                        created_at=_now(),
-                    ).on_conflict_do_nothing(constraint="uq_tenant_identifier")
-                    await db.execute(id_stmt)
+                        canonical_title=canon_title,
+                        brand=brand,
+                        model=model_num,
+                        description=norm.get("description"),
+                        category_path=category_path,
+                        attributes=merged_attrs,
+                        embedding=canon_vec,
+                        quality_score=quality_score,
+                        status=policy_status,
+                    )
+                    db.add(canon)
+                    await db.flush()
+                    canonical_id = canon.id
+                    stats["created"] += 1
+
+                    if norm.get("barcode"):
+                        id_stmt = pg_insert(ProductIdentifier).values(
+                            id=str(__import__("uuid").uuid4()),
+                            tenant_id=job.tenant_id,
+                            canonical_product_id=canon.id,
+                            identifier_type="BARCODE",
+                            identifier_value=str(norm["barcode"]),
+                            created_at=_now(),
+                        ).on_conflict_do_nothing(constraint="uq_tenant_identifier")
+                        await db.execute(id_stmt)
 
             # Upsert SupplierOffer (linked if canonical_id resolved, or pending review)
-            offer_supplier_id = sp.supplier_id or job.supplier_id
-            if offer_supplier_id is None:
-                continue
             price_val = Decimal(str(norm["price"])) if norm.get("price") is not None else None
             offer_stmt = pg_insert(SupplierOffer).values(
                 id=str(__import__("uuid").uuid4()),
@@ -230,23 +281,37 @@ async def enrich_import_job(
             )
             await db.execute(offer_stmt)
 
-            # Create ReviewTask when policy or match requires human review
+            # Create or update ReviewTask idempotently when policy or match requires human review
             if match_decision == "REVIEW" or policy_status == "NEEDS_REVIEW":
                 reasons = []
                 if match_decision == "REVIEW":
                     reasons.append(f"Ambiguous match (score {score:.2f})")
                 if policy_status == "NEEDS_REVIEW":
                     reasons.append(f"Quality score {quality_score}/100 or warnings")
-                db.add(
-                    ReviewTask(
-                        tenant_id=job.tenant_id,
-                        supplier_product_id=sp.id,
-                        canonical_product_id=canonical_id or cand_id,
-                        status="PENDING",
-                        reason="; ".join(reasons),
+                reason_str = "; ".join(reasons)
+                existing_rt = (
+                    await db.execute(
+                        select(ReviewTask).where(
+                            ReviewTask.tenant_id == job.tenant_id,
+                            ReviewTask.supplier_product_id == sp.id,
+                            ReviewTask.status == "PENDING",
+                        )
                     )
-                )
-                stats["review_tasks"] += 1
+                ).scalar_one_or_none()
+                if existing_rt is not None:
+                    existing_rt.canonical_product_id = canonical_id or cand_id
+                    existing_rt.reason = reason_str
+                else:
+                    db.add(
+                        ReviewTask(
+                            tenant_id=job.tenant_id,
+                            supplier_product_id=sp.id,
+                            canonical_product_id=canonical_id or cand_id,
+                            status="PENDING",
+                            reason=reason_str,
+                        )
+                    )
+                    stats["review_tasks"] += 1
 
             await db.commit()
 

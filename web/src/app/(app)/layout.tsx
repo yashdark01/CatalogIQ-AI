@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
-import { useGetMeQuery, useGetReviewsQuery, useLogoutMutation } from "@/store/catalogApi";
+import { catalogApi, useGetMeQuery, useGetReviewsQuery, useLogoutMutation } from "@/store/catalogApi";
 import { useAppDispatch } from "@/store/hooks";
 import { setUser, clearUser } from "@/store/authSlice";
 import { Button } from "@/components/ui/button";
@@ -63,15 +63,23 @@ function pageTitleFromPath(pathname: string): string {
   return "CatalogIQ AI";
 }
 
-function SidebarContent({
+const PendingReviewsBadge = memo(function PendingReviewsBadge() {
+  const { data: pendingReviews = [] } = useGetReviewsQuery("PENDING");
+  if (pendingReviews.length === 0) return null;
+  return (
+    <Badge variant="warning" className="h-5 px-1.5 text-[10px]">
+      {pendingReviews.length}
+    </Badge>
+  );
+});
+
+const SidebarContent = memo(function SidebarContent({
   email,
   role,
-  pendingReviews,
   onNavigate,
 }: {
   email: string;
   role: string;
-  pendingReviews: number;
   onNavigate?: () => void;
 }) {
   const router = useRouter();
@@ -80,9 +88,13 @@ function SidebarContent({
   const pathname = usePathname();
 
   async function handleLogout() {
-    await logout();
-    dispatch(clearUser());
-    router.push("/login");
+    try {
+      await logout();
+    } finally {
+      dispatch(catalogApi.util.resetApiState());
+      dispatch(clearUser());
+      router.push("/login");
+    }
   }
 
   return (
@@ -122,11 +134,7 @@ function SidebarContent({
                 >
                   <Icon className="h-4 w-4 shrink-0" />
                   <span className="flex-1 truncate">{label}</span>
-                  {badgeKey === "reviews" && pendingReviews > 0 && (
-                    <Badge variant="warning" className="h-5 px-1.5 text-[10px]">
-                      {pendingReviews}
-                    </Badge>
-                  )}
+                  {badgeKey === "reviews" && <PendingReviewsBadge />}
                 </Link>
               );
             })}
@@ -153,16 +161,13 @@ function SidebarContent({
       </div>
     </div>
   );
-}
+});
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
   const dispatch = useAppDispatch();
   const { data: user, isLoading, isError } = useGetMeQuery();
-  const { data: pendingReviews = [] } = useGetReviewsQuery("PENDING", {
-    skip: !user,
-  });
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [dark, setDark] = useState(false);
@@ -175,17 +180,19 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  function toggleTheme() {
-    const next = !dark;
-    setDark(next);
-    if (next) {
-      document.documentElement.classList.add("dark");
-      localStorage.setItem("catalogiq_theme", "dark");
-    } else {
-      document.documentElement.classList.remove("dark");
-      localStorage.setItem("catalogiq_theme", "light");
-    }
-  }
+  const toggleTheme = useCallback(() => {
+    setDark((prev) => {
+      const next = !prev;
+      if (next) {
+        document.documentElement.classList.add("dark");
+        localStorage.setItem("catalogiq_theme", "dark");
+      } else {
+        document.documentElement.classList.remove("dark");
+        localStorage.setItem("catalogiq_theme", "light");
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (!isLoading) {
@@ -225,7 +232,6 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           <SidebarContent
             email={user.email}
             role={user.role}
-            pendingReviews={pendingReviews.length}
           />
         </div>
       </aside>
@@ -238,17 +244,19 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             onClick={() => setMobileOpen(false)}
           />
           <div className="relative z-10 w-64 h-full border-r shadow-xl">
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Close navigation menu"
               onClick={() => setMobileOpen(false)}
-              className="absolute right-2 top-3 rounded-md p-1.5 text-muted-foreground hover:bg-accent"
+              className="absolute right-2 top-3 h-8 w-8 text-muted-foreground hover:text-foreground"
             >
               <X className="h-4 w-4" />
-            </button>
+            </Button>
             <SidebarContent
               email={user.email}
               role={user.role}
-              pendingReviews={pendingReviews.length}
               onNavigate={() => setMobileOpen(false)}
             />
           </div>

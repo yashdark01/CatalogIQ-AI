@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import uuid
 from typing import Optional
@@ -641,6 +643,57 @@ async def list_import_rows(
     stmt = stmt.order_by(SupplierProduct.created_at.asc()).limit(limit).offset(offset)
     res = await db.execute(stmt)
     return _envelope([_product_row_out(p) for p in res.scalars().all()], _rid(request))
+
+
+@router.get("/imports/{import_id}/rows/export")
+async def export_import_rows_csv(
+    import_id: str,
+    row_status: Optional[str] = Query(default="FAILED", alias="status"),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    job_res = await db.execute(
+        select(ImportJob).where(
+            ImportJob.id == import_id,
+            ImportJob.tenant_id == user.tenant_id,
+        )
+    )
+    job = job_res.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import job not found")
+    if user.role == "supplier_operator":
+        if not job.supplier_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No access to this supplier")
+        await require_supplier_access(job.supplier_id, user, db)
+
+    stmt = select(SupplierProduct).where(
+        SupplierProduct.import_job_id == import_id,
+        SupplierProduct.tenant_id == user.tenant_id,
+    )
+    if row_status:
+        stmt = stmt.where(SupplierProduct.status == row_status.upper())
+    stmt = stmt.order_by(SupplierProduct.created_at.asc())
+    res = await db.execute(stmt)
+    items = res.scalars().all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["row_key", "supplier_sku", "status", "error_code", "error_detail"])
+    for p in items:
+        writer.writerow([
+            p.source_record_key,
+            p.supplier_sku or "",
+            p.status,
+            p.error_code or "",
+            p.error_detail or "",
+        ])
+    buf.seek(0)
+    filename = f"import_{import_id[:8]}_{(row_status or 'all').lower()}_rows.csv"
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/imports/{import_id}/events")

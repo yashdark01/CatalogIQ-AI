@@ -258,3 +258,56 @@ async def test_streaming_upload_spools_and_enforces_limit():
             max_bytes=1500,
             chunk_size=1024,
         )
+
+
+@pytest.mark.asyncio
+async def test_export_import_rows_csv_returns_all_failed_rows(client: AsyncClient):
+    """P0-4: GET /catalog/imports/{id}/rows/export streams all matching rows as CSV."""
+    from app.models import ImportJob, SupplierProduct
+
+    async with TestSession() as db_session:
+        tenant = await _make_tenant(db_session, "ExportCsvCo")
+        admin = await _make_user(db_session, tenant.id, "admin@exportcsv.test", "tenant_admin")
+        sup = await _make_supplier(db_session, tenant.id, "ExportCsvSup")
+        job = ImportJob(
+            tenant_id=tenant.id,
+            supplier_id=sup.id,
+            created_by=admin.id,
+            status="PARTIALLY_COMPLETED",
+            source_key="tenants/t/export.csv",
+            checksum="0" * 64,
+            filename="export.csv",
+            content_type="text/csv",
+            byte_size=100,
+            idempotency_key=str(uuid.uuid4()),
+            total_rows=60,
+            processed_rows=60,
+            failed_rows=60,
+        )
+        db_session.add(job)
+        await db_session.flush()
+        for i in range(60):
+            db_session.add(
+                SupplierProduct(
+                    tenant_id=tenant.id,
+                    supplier_id=sup.id,
+                    import_job_id=job.id,
+                    source_record_key=f"row:{i+1}",
+                    supplier_sku=f"SKU-{i+1}",
+                    raw_data={},
+                    status="FAILED",
+                    error_code="INVALID_PRICE",
+                    error_detail="Negative price",
+                )
+            )
+        await db_session.commit()
+
+    res = await client.get(
+        f"/api/v1/catalog/imports/{job.id}/rows/export?status=FAILED",
+        cookies=_cookie_for(admin),
+    )
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("text/csv")
+    lines = [l for l in res.text.strip().splitlines() if l]
+    assert len(lines) == 61  # header + all 60 failed rows (not capped at 50)
+

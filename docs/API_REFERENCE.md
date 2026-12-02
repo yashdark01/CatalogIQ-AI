@@ -56,6 +56,7 @@ All endpoints (except `GET /health`, `POST /api/v1/auth/login`, and `POST /api/v
 | `POST` | `/api/v1/catalog/imports/{import_id}/retry` | `IMPORT_ALLOWED_ROLES` | `202` | Re-queues `FAILED`, `PARTIALLY_COMPLETED`, or `CANCELLED` job. `409` otherwise. |
 | `POST` | `/api/v1/catalog/imports/{import_id}/cancel` | `IMPORT_ALLOWED_ROLES` | `200` | Cancels `QUEUED`, `PROCESSING`, or `AWAITING_APPROVAL` job. `409` otherwise. |
 | `GET` | `/api/v1/catalog/imports/{import_id}/rows` | Supplier access | `200` | Query: `status`, `limit` (1–200), `offset` (>=0). `404`, `422`. |
+| `GET` | `/api/v1/catalog/imports/{import_id}/rows/export` | Supplier access | `200` | Query: `status` (`FAILED` default). Streams all matching rows as `text/csv`. `404`. |
 | `GET` | `/api/v1/catalog/imports/{import_id}/events` | Supplier access | `200` | SSE (`text/event-stream`) live ingestion/enrichment events. `404`. |
 | `POST` | `/api/v1/catalog/imports/{import_id}/enrich` | `IMPORT_ALLOWED_ROLES` | `202` | Body: `{provider?, model?}`. Requires `COMPLETED`/`PARTIALLY_COMPLETED` (`409`). `422` if unsupported provider or missing API key. |
 
@@ -85,7 +86,8 @@ All endpoints (except `GET /health`, `POST /api/v1/auth/login`, and `POST /api/v
 | `GET` | `/api/v1/catalog/listings` | Any | `200` | Lists `ChannelListing` records. |
 | `POST` | `/api/v1/catalog/listings/{listing_id}/reconcile` | Any | `200` | Queries remote adapter status. `404`, `409 "Listing has no external_listing_id to reconcile"`. |
 | `GET` | `/api/v1/catalog/dashboard` | Any | `200` | Returns pipeline KPI counts (`suppliers`, `imports`, `pending_reviews`, `canonical_products`, `approved_products`, `published_listings`). |
-| `GET` | `/metrics` | Public | `200` | Operational metrics snapshot (`imports_by_status`, `pending_reviews`, `published_listings`). |
+| `GET` | `/metrics` | Public | `200` | Operational metrics JSON snapshot (`imports_by_status`, `pending_reviews`, `published_listings`, `dlq_depths`). |
+| `GET` | `/metrics/prometheus` | Public | `200` | Prometheus text-format metrics (`catalogiq_llm_requests_total`, `catalogiq_llm_tokens_total`, `catalogiq_llm_latency_seconds`, `catalogiq_grounding_failures_total`, `catalogiq_match_decisions_total`). |
 
 ---
 
@@ -96,6 +98,6 @@ All endpoints (except `GET /health`, `POST /api/v1/auth/login`, and `POST /api/v
 | `POST` | `/api/v1/mappings/suggest` | `IMPORT_ALLOWED_ROLES` | `200` | Multipart `file` (or `import_id`) + `supplier_id`, `use_saved_profile`, `use_llm`. Profiles columns, applies alias/semantic/LLM suggestions, validates types/ambiguity, and detects schema drift. |
 | `GET` | `/api/v1/mappings/{mapping_run_id}` | Supplier access | `200` | Retrieves a mapping run with profiled columns, suggestions, and warnings. `404 "Mapping run not found"`. |
 | `PATCH` | `/api/v1/mappings/{mapping_run_id}` | `IMPORT_ALLOWED_ROLES` | `200` | Body: `{mappings}`. Re-validates edited/ignored column mappings. |
-| `POST` | `/api/v1/mappings/{mapping_run_id}/approve` | `IMPORT_ALLOWED_ROLES` | `200` | Body: `{save_profile, profile_name}`. Approves mapping run, optionally saves a versioned `SupplierMappingProfile`, and writes `AuditEvent`. `422` if `blocked`. |
-| `POST` | `/api/v1/mappings/{mapping_run_id}/reject` | `IMPORT_ALLOWED_ROLES` | `200` | Marks mapping run `rejected`. |
+| `POST` | `/api/v1/mappings/{mapping_run_id}/approve` | `IMPORT_ALLOWED_ROLES` | `200` | Body: `{save_profile, profile_name}`. Approves mapping run, optionally saves a versioned `SupplierMappingProfile` (serialized with `FOR UPDATE`), and writes `AuditEvent`. `422` if `blocked` or any invalid mapped field; `409` on version conflict. |
+| `POST` | `/api/v1/mappings/{mapping_run_id}/reject` | `IMPORT_ALLOWED_ROLES` + Supplier access | `200` | Marks mapping run `rejected` (enforces `require_supplier_access`). `403`, `404`. |
 | `POST` | `/api/v1/suppliers/{supplier_id}/mapping-profiles/{profile_id}/validate` | Supplier access | `200` | Multipart `file`. Checks incoming file against a saved profile for schema drift (`added`, `removed`, `type_changed`). |

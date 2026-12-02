@@ -6,11 +6,11 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 
 ## Key Capabilities
 
-- **Single & Multi-Supplier Ingestion (`/catalog`, `/imports/new`):** Upload `.csv`, `.xlsx`, and `.json` files (up to 20 MB) through the **6-Step Horizontal Import & Mapping Wizard** (`Upload -> Preprocessing -> AutoMapping -> Cleanup -> Review -> Submit`) or `/catalog` multi-supplier inspect (`AWAITING_APPROVAL` -> `CREATE` / `SKIP`).
-- **Intelligent Schema Mapping Engine (`/suppliers/[id]/mappings`, `/api/v1/mappings/*`):** Bounded file profiling, header normalisation & collision detection, curated aliases (`product_name -> title`), semantic ranking, timeout-safe LLM fallback, schema drift detection, and versioned supplier profiles.
-- **Real-Time Worker & SSE Progress (`/imports/[id]`):** Asynchronous Redis Streams worker (`catalog:imports`) with lease locking, live Server-Sent Events (SSE), cancel, retry, rename, and cascade delete.
-- **Grounded Multi-Provider AI Enrichment:** LangGraph pipeline (`extract_and_classify` + claim grounding) supporting **Groq** (`openai/gpt-oss-120b` default), **OpenAI**, **Anthropic**, and **Google Gemini**.
-- **Deterministic & Fuzzy Entity Matching:** Exact barcode (`gtin`/`ean`/`upc`) auto-merging into `CanonicalProduct` + `SupplierOffer`, with variant-conflict detection routing ambiguous matches to HITL review.
+- **Single & Multi-Supplier Ingestion (`/catalog`, `/imports/new`):** Stream `.csv`, `.xlsx`, and `.json` files (up to 20 MB via `SpooledTemporaryFile`) through the **6-Step Horizontal Import & Mapping Wizard** (`Upload -> Preprocessing -> AutoMapping -> Cleanup -> Review -> Submit`) or `/catalog` multi-supplier inspect (`AWAITING_APPROVAL` -> `CREATE` / `SKIP`).
+- **Intelligent Schema Mapping Engine (`/suppliers/[id]/mappings`, `/api/v1/mappings/*`):** Bounded file profiling, header normalisation & collision detection, curated aliases (`product_name -> title`), semantic ranking, timeout-safe LLM fallback, schema drift detection, concurrency-safe versioned supplier profiles, and strict approval validation (blocks invalid/incompatible mappings).
+- **Real-Time Worker & SSE Progress (`/imports/[id]`):** Isolated concurrent Redis Streams consumer loops (`catalog:imports`, `catalog:enrich`, `catalog:publish`) with Redis lease locking, retry backoff, dead-letter queues (`dlq`), live Server-Sent Events (SSE), cancel, retry, rename, cascade delete, and full failed-row CSV export.
+- **Grounded Multi-Provider AI Enrichment:** 4-node LangGraph pipeline (`load_evidence -> extract_and_classify -> validate_output -> calculate_quality`) with `include_raw=True` token accounting, `asyncio.wait_for` timeouts + retries, category evidence validation, and failure-safe caching supporting **Groq** (`openai/gpt-oss-120b` default), **OpenAI**, **Anthropic**, and **Google Gemini**.
+- **3-Stage Hybrid Entity Matching (`ALGORITHM_VERSION = "2.0"`):** Exact barcode (`gtin`/`ean`/`upc`) matching + PostgreSQL `pg_trgm` lexical + local ONNX `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim) `pgvector` HNSW semantic retrieval fused via **Reciprocal Rank Fusion (RRF)**, with variant-conflict protection routing ambiguous matches to HITL review.
 - **Human-in-the-Loop (HITL) Review Queue (`/reviews`):** Visual side-by-side comparison and JSON inspector, `APPROVED` / `REJECTED` / `EDIT_APPROVE` / `MERGE` actions, optimistic concurrency (`expected_version`), and immutable `AuditEvent` history.
 - **Approval & Marketplace Publishing (`/products`, `/listings`):** Approve canonical products, queue publishing to sandbox channels (`amazon_sandbox`, `shopify_sandbox`, `flipkart_sandbox`), and reconcile remote listing status.
 
@@ -34,9 +34,9 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 | Service | Stack / Image | Host Port | Purpose |
 | :--- | :--- | :--- | :--- |
 | `web` | Next.js 15, TypeScript, Tailwind CSS, shadcn/ui, RTK Query | `3000` | Web UI & `/api/*` proxy to `api` |
-| `api` | FastAPI (Python 3.12, `uv`, SQLAlchemy 2 async) | `8000` | REST API, SSE streams, `/health` |
-| `worker` | Python async worker (`app.worker`) | — | Redis Streams consumer (ingestion, AI, publish) |
-| `postgres` | `postgres:16` | `5432` | Primary DB (`catalogue`) & test DB (`catalogue_test`) |
+| `api` | FastAPI (Python 3.12, `uv`, SQLAlchemy 2 async) | `8000` | REST API, SSE streams, `/health`, `/metrics`, `/metrics/prometheus` |
+| `worker` | Python async worker (`app.worker`) | — | Isolated Redis Streams consumers (ingestion, AI, publish + DLQs) |
+| `postgres` | `pgvector/pgvector:pg16` | `5432` | Primary DB (`catalogue`, `pg_trgm` + `pgvector` 384-dim HNSW) & test DB (`catalogue_test`) |
 | `redis` | `redis:7-alpine` | `6379` | Streams, lease locks, cancel flags, SSE pub/sub |
 | `minio` | `pgsty/minio:latest` | `9000` / `9001` | S3-compatible storage for uploaded files (console on `9001`) |
 
