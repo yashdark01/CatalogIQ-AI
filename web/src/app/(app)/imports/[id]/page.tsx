@@ -5,6 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { toast } from "sonner";
 import {
+  catalogApi,
   useCancelImportMutation,
   useDeleteImportMutation,
   useEnrichImportMutation,
@@ -14,12 +15,40 @@ import {
   useRetryImportMutation,
   useUpdateImportMutation,
 } from "@/store/catalogApi";
+import { useAppDispatch } from "@/store/hooks";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageHeader } from "@/components/ui/page-header";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   ArrowLeft,
   Ban,
@@ -117,6 +146,7 @@ function Row({ label, value }: { label: string; value: React.ReactNode }) {
 export default function ImportDetailPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
+  const dispatch = useAppDispatch();
   const {
     data: job,
     isLoading,
@@ -145,10 +175,12 @@ export default function ImportDetailPage() {
 
   const [editingName, setEditingName] = useState(false);
   const [newName, setNewName] = useState("");
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const [live, setLive] = useState<LiveEvent | null>(null);
   const [eventLog, setEventLog] = useState<LiveEvent[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
+  const [streamEpoch, setStreamEpoch] = useState(0);
   const enrichEsRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
@@ -201,7 +233,7 @@ export default function ImportDetailPage() {
       es.close();
       setSseConnected(false);
     };
-  }, [id, refetchJob, refetchRows]);
+  }, [id, streamEpoch, refetchJob, refetchRows]);
 
   const currentStatus = live?.status ?? job?.status ?? "QUEUED";
   const currentStep = live?.step ?? currentStatus;
@@ -227,6 +259,7 @@ export default function ImportDetailPage() {
       toast.success("Import re-queued");
       setEventLog([]);
       setLive(null);
+      setStreamEpoch((e) => e + 1);
       refetchJob();
     } catch {
       toast.error("Unable to retry import");
@@ -256,10 +289,7 @@ export default function ImportDetailPage() {
     }
   }
 
-  async function handleDelete() {
-    if (!window.confirm(`Delete import "${job?.filename ?? id}"? This cannot be undone.`)) {
-      return;
-    }
+  async function confirmDelete() {
     try {
       await deleteImport(id).unwrap();
       toast.success("Import deleted");
@@ -299,6 +329,16 @@ export default function ImportDetailPage() {
             es.close();
             enrichEsRef.current = null;
             setEnrichingLive(false);
+            dispatch(
+              catalogApi.util.invalidateTags([
+                "Product",
+                "Review",
+                "ImportJob",
+                { type: "ImportJob", id },
+              ])
+            );
+            refetchJob();
+            refetchRows();
           }
         } catch {
           // ignore
@@ -382,7 +422,7 @@ export default function ImportDetailPage() {
                 size="sm"
                 variant="ghost"
                 aria-label="Delete import"
-                onClick={handleDelete}
+                onClick={() => setConfirmDeleteOpen(true)}
                 disabled={deleting}
               >
                 <Trash2 className="h-4 w-4 text-destructive" />
@@ -414,6 +454,40 @@ export default function ImportDetailPage() {
           </Button>
         </form>
       )}
+
+      {/* Prioritized Validation KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <Card>
+          <CardHeader className="pb-1 pt-3 px-4">
+            <CardTitle className="text-xs font-medium text-muted-foreground">Total Rows</CardTitle>
+          </CardHeader>
+          <CardContent className="pb-3 px-4 text-2xl font-bold tabular-nums">{totalRows}</CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1 pt-3 px-4">
+            <CardTitle className="text-xs font-medium text-muted-foreground">Valid</CardTitle>
+          </CardHeader>
+          <CardContent className="pb-3 px-4 text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+            {validRows}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1 pt-3 px-4">
+            <CardTitle className="text-xs font-medium text-muted-foreground">Review</CardTitle>
+          </CardHeader>
+          <CardContent className="pb-3 px-4 text-2xl font-bold tabular-nums text-amber-600 dark:text-amber-400">
+            {reviewRows}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1 pt-3 px-4">
+            <CardTitle className="text-xs font-medium text-muted-foreground">Failed</CardTitle>
+          </CardHeader>
+          <CardContent className="pb-3 px-4 text-2xl font-bold tabular-nums text-destructive">
+            {failedRows}
+          </CardContent>
+        </Card>
+      </div>
 
       {/* Live Workflow Stepper */}
       <Card>
@@ -478,9 +552,12 @@ export default function ImportDetailPage() {
           )}
 
           {errorSummary && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-              {errorSummary}
-            </div>
+            <Alert variant="destructive">
+              <div>
+                <AlertTitle>Import Error</AlertTitle>
+                <AlertDescription>{errorSummary}</AlertDescription>
+              </div>
+            </Alert>
           )}
 
           {eventLog.length > 0 && (
@@ -507,28 +584,31 @@ export default function ImportDetailPage() {
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-3">
-              <select
-                aria-label="Select AI model for enrichment"
+              <Select
                 value={
                   selectedModelKey ||
                   (aiModels
                     ? `${aiModels.default_provider}:${aiModels.default_model}`
                     : "")
                 }
-                onChange={(e) => setSelectedModelKey(e.target.value)}
-                className="flex h-9 rounded-md border border-input bg-background px-3 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                onValueChange={setSelectedModelKey}
               >
-                {(aiModels?.models ?? []).map((m) => (
-                  <option
-                    key={`${m.provider}:${m.model}`}
-                    value={`${m.provider}:${m.model}`}
-                  >
-                    {m.label}
-                    {m.is_default ? " (Default)" : ""}
-                    {!m.configured ? " — No API Key" : ""}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger aria-label="Select AI model for enrichment" className="w-[260px]">
+                  <SelectValue placeholder="Select AI model…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {(aiModels?.models ?? []).map((m) => (
+                    <SelectItem
+                      key={`${m.provider}:${m.model}`}
+                      value={`${m.provider}:${m.model}`}
+                    >
+                      {m.label}
+                      {m.is_default ? " (Default)" : ""}
+                      {!m.configured ? " — No API Key" : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               <Button
                 size="sm"
                 onClick={handleEnrich}
@@ -627,26 +707,26 @@ export default function ImportDetailPage() {
                 Export Failed CSV
               </Button>
             )}
-            <div className="flex gap-1">
-            {[
-              { label: "All", val: "" },
-              { label: "Failed", val: "FAILED" },
-              { label: "Review", val: "REVIEW" },
-              { label: "Valid", val: "VALID" },
-            ].map((t) => (
-              <Button
-                key={t.label}
-                size="sm"
-                variant={rowFilter === t.val ? "default" : "outline"}
-                onClick={() => {
-                  setRowFilter(t.val);
-                  setRowOffset(0);
-                }}
-              >
-                {t.label}
-              </Button>
-            ))}
-          </div>
+            <Tabs
+              value={rowFilter || "__ALL__"}
+              onValueChange={(val) => {
+                setRowFilter(val === "__ALL__" ? "" : val);
+                setRowOffset(0);
+              }}
+            >
+              <TabsList>
+                {[
+                  { label: "All", val: "__ALL__" },
+                  { label: "Failed", val: "FAILED" },
+                  { label: "Review", val: "REVIEW" },
+                  { label: "Valid", val: "VALID" },
+                ].map((t) => (
+                  <TabsTrigger key={t.label} value={t.val}>
+                    {t.label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
           </div>
         </CardHeader>
         <CardContent>
@@ -656,24 +736,24 @@ export default function ImportDetailPage() {
             </p>
           ) : (
             <div className="rounded-md border overflow-hidden">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b bg-muted/50">
-                    <th className="text-left px-3 py-2 font-medium">Row</th>
-                    <th className="text-left px-3 py-2 font-medium">SKU</th>
-                    <th className="text-left px-3 py-2 font-medium">Status</th>
-                    <th className="text-left px-3 py-2 font-medium">Error / Note</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <Table className="text-xs">
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="px-3">Row</TableHead>
+                    <TableHead className="px-3">SKU</TableHead>
+                    <TableHead className="px-3">Status</TableHead>
+                    <TableHead className="px-3">Error / Note</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {rows.map((r) => (
-                    <tr key={r.id} className="border-b last:border-b-0">
-                      <td className="px-3 py-2 font-mono">{r.source_record_key}</td>
-                      <td className="px-3 py-2 font-mono">{r.supplier_sku ?? "—"}</td>
-                      <td className="px-3 py-2">
+                    <TableRow key={r.id}>
+                      <TableCell className="px-3 py-2 font-mono">{r.source_record_key}</TableCell>
+                      <TableCell className="px-3 py-2 font-mono">{r.supplier_sku ?? "—"}</TableCell>
+                      <TableCell className="px-3 py-2">
                         <Badge variant={statusVariant(r.status) as any}>{r.status}</Badge>
-                      </td>
-                      <td className="px-3 py-2 text-muted-foreground">
+                      </TableCell>
+                      <TableCell className="px-3 py-2 text-muted-foreground">
                         {r.error_code ? (
                           <span>
                             <strong className="text-foreground">{r.error_code}:</strong>{" "}
@@ -682,11 +762,11 @@ export default function ImportDetailPage() {
                         ) : (
                           "—"
                         )}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
           )}
           {(rowOffset > 0 || rows.length === ROW_PAGE_SIZE) && (
@@ -716,6 +796,29 @@ export default function ImportDetailPage() {
           )}
         </CardContent>
       </Card>
+
+      <AlertDialog open={confirmDeleteOpen} onOpenChange={setConfirmDeleteOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete import job?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Delete &ldquo;{job?.filename ?? id}&rdquo;? This permanently removes the import job
+              and its associated rows and cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setConfirmDeleteOpen(false);
+                void confirmDelete();
+              }}
+            >
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

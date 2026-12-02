@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
   ReviewTask,
@@ -9,15 +9,37 @@ import {
   useGetAuditEventsQuery,
   useGetReviewsQuery,
 } from "@/store/catalogApi";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Separator } from "@/components/ui/separator";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  AlertTriangle,
   Check,
   ClipboardCheck,
   Code2,
@@ -29,7 +51,7 @@ import {
   X,
 } from "lucide-react";
 
-function ReviewCard({ r }: { r: ReviewTask }) {
+const ReviewCard = memo(function ReviewCard({ r }: { r: ReviewTask }) {
   const [viewMode, setViewMode] = useState<"visual" | "json">("visual");
   const [editing, setEditing] = useState(false);
   const [note, setNote] = useState("");
@@ -83,6 +105,7 @@ function ReviewCard({ r }: { r: ReviewTask }) {
 
   const [assignReview, { isLoading: assigning }] = useAssignReviewMutation();
   const [decideReview, { isLoading: deciding }] = useDecideReviewMutation();
+  const [confirmAction, setConfirmAction] = useState<"REJECTED" | "MERGE" | null>(null);
 
   async function handleAssign() {
     try {
@@ -93,21 +116,9 @@ function ReviewCard({ r }: { r: ReviewTask }) {
     }
   }
 
-  async function handleDecide(
+  async function submitDecision(
     decision: "APPROVED" | "REJECTED" | "EDIT_APPROVE" | "MERGE"
   ) {
-    if (
-      decision === "REJECTED" &&
-      !window.confirm("Reject this product review? This marks the item as rejected.")
-    ) {
-      return;
-    }
-    if (
-      decision === "MERGE" &&
-      !window.confirm("Merge this supplier product into the existing canonical product?")
-    ) {
-      return;
-    }
     try {
       await decideReview({
         id: r.id,
@@ -126,6 +137,16 @@ function ReviewCard({ r }: { r: ReviewTask }) {
     }
   }
 
+  function handleDecide(
+    decision: "APPROVED" | "REJECTED" | "EDIT_APPROVE" | "MERGE"
+  ) {
+    if (decision === "REJECTED" || decision === "MERGE") {
+      setConfirmAction(decision);
+      return;
+    }
+    void submitDecision(decision);
+  }
+
   return (
     <Card>
       <CardHeader className="flex flex-row items-start justify-between gap-4 pb-3">
@@ -141,41 +162,39 @@ function ReviewCard({ r }: { r: ReviewTask }) {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          {/* Visual | JSON Tab Switcher */}
-          <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
-            <button
-              type="button"
-              onClick={() => setViewMode("visual")}
-              className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                viewMode === "visual"
-                  ? "bg-background shadow-sm text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <Eye className="h-3.5 w-3.5" />
-              Visual
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("json")}
-              className={`inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                viewMode === "json"
-                  ? "bg-background shadow-sm text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <Code2 className="h-3.5 w-3.5" />
-              JSON
-            </button>
-          </div>
+          <Tabs
+            value={viewMode}
+            onValueChange={(v) => setViewMode(v as "visual" | "json")}
+          >
+            <TabsList>
+              <TabsTrigger value="visual" className="gap-1">
+                <Eye className="h-3.5 w-3.5" />
+                Visual
+              </TabsTrigger>
+              <TabsTrigger value="json" className="gap-1">
+                <Code2 className="h-3.5 w-3.5" />
+                JSON
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+          {r.assigned_to && (
+            <Badge variant="secondary" className="gap-1">
+              <UserCheck className="h-3 w-3" />
+              Assigned
+            </Badge>
+          )}
           <Badge variant="warning">{r.status}</Badge>
         </div>
       </CardHeader>
 
       <CardContent className="flex flex-col gap-4">
-        <div className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded px-3 py-2">
-          <strong>Review Reason:</strong> {r.reason}
-        </div>
+        <Alert variant="warning">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          <div>
+            <AlertTitle>Review Reason</AlertTitle>
+            <AlertDescription>{r.reason}</AlertDescription>
+          </div>
+        </Alert>
 
         {viewMode === "json" ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -200,106 +219,147 @@ function ReviewCard({ r }: { r: ReviewTask }) {
           <div className="flex flex-col gap-4">
             {/* Side-by-side Source vs AI Proposed */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="rounded-md border p-3 bg-muted/20">
-                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-2">
-                  Supplier Source Values
-                </p>
-                <dl className="grid grid-cols-2 gap-y-1.5 text-xs">
-                  <dt className="text-muted-foreground">Title</dt>
-                  <dd className="font-medium truncate">{String(norm.title ?? "—")}</dd>
-                  <dt className="text-muted-foreground">Brand</dt>
-                  <dd className="font-medium">{String(norm.brand ?? "—")}</dd>
-                  <dt className="text-muted-foreground">Price</dt>
-                  <dd className="font-medium">
-                    {norm.price != null ? `${norm.currency ?? ""} ${norm.price}` : "—"}
-                  </dd>
-                  <dt className="text-muted-foreground">Barcode / GTIN</dt>
-                  <dd className="font-mono">{String(norm.barcode ?? raw.gtin ?? "—")}</dd>
-                  <dt className="text-muted-foreground">MPN</dt>
-                  <dd className="font-mono">{String(raw.mpn ?? "—")}</dd>
-                </dl>
-              </div>
+              <Card className="bg-muted/20">
+                <CardHeader className="py-2.5 px-4">
+                  <CardTitle className="text-xs uppercase tracking-wide text-muted-foreground">
+                    Supplier Source Values
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="p-0">
+                  <Table className="text-xs">
+                    <TableBody>
+                      <TableRow>
+                        <TableCell className="text-muted-foreground py-2">Title</TableCell>
+                        <TableCell className="font-medium text-right truncate max-w-[220px] py-2">
+                          {String(norm.title ?? "—")}
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell className="text-muted-foreground py-2">Brand</TableCell>
+                        <TableCell className="font-medium text-right py-2">
+                          {String(norm.brand ?? "—")}
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell className="text-muted-foreground py-2">Price</TableCell>
+                        <TableCell className="font-medium text-right tabular-nums py-2">
+                          {norm.price != null ? `${norm.currency ?? ""} ${norm.price}` : "—"}
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell className="text-muted-foreground py-2">Barcode / GTIN</TableCell>
+                        <TableCell className="font-mono text-right py-2">
+                          {String(norm.barcode ?? raw.gtin ?? "—")}
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell className="text-muted-foreground py-2">MPN</TableCell>
+                        <TableCell className="font-mono text-right py-2">
+                          {String(raw.mpn ?? "—")}
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
+                </CardContent>
+              </Card>
 
-              <div className="rounded-md border p-3">
-                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-2">
-                  AI Proposed &amp; Evidence
-                </p>
-                <dl className="grid grid-cols-2 gap-y-1.5 text-xs">
-                  <dt className="text-muted-foreground">Brand</dt>
-                  <dd className="font-medium">
-                    {validated.brand?.value ?? "—"}{" "}
-                    {validated.brand?.source && (
-                      <span className="text-[10px] text-muted-foreground">
-                        ({validated.brand.source} · {Math.round((validated.brand.confidence ?? 0) * 100)}%)
-                      </span>
-                    )}
-                  </dd>
-                  <dt className="text-muted-foreground">Model</dt>
-                  <dd className="font-medium">
-                    {validated.model_number?.value ?? "—"}{" "}
-                    {validated.model_number?.source && (
-                      <span className="text-[10px] text-muted-foreground">
-                        ({validated.model_number.source})
-                      </span>
-                    )}
-                  </dd>
-                  <dt className="text-muted-foreground">Category</dt>
-                  <dd className="font-medium">
-                    {categoryValue ?? "—"}{" "}
-                    {categorySource && (
-                      <span className="text-[10px] text-muted-foreground">
-                        ({categorySource}
-                        {categoryConfidence != null
-                          ? ` · ${Math.round(categoryConfidence * 100)}%`
-                          : ""}
-                        )
-                      </span>
-                    )}
-                  </dd>
-                </dl>
+              <Card>
+                <CardHeader className="py-2.5 px-4">
+                  <CardTitle className="text-xs uppercase tracking-wide text-muted-foreground">
+                    AI Proposed &amp; Evidence
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="p-0">
+                  <Table className="text-xs">
+                    <TableBody>
+                      <TableRow>
+                        <TableCell className="text-muted-foreground py-2">Brand</TableCell>
+                        <TableCell className="font-medium text-right py-2">
+                          {validated.brand?.value ?? "—"}{" "}
+                          {validated.brand?.source && (
+                            <span className="text-[10px] text-muted-foreground">
+                              ({validated.brand.source} ·{" "}
+                              {Math.round((validated.brand.confidence ?? 0) * 100)}%)
+                            </span>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell className="text-muted-foreground py-2">Model</TableCell>
+                        <TableCell className="font-medium text-right py-2">
+                          {validated.model_number?.value ?? "—"}{" "}
+                          {validated.model_number?.source && (
+                            <span className="text-[10px] text-muted-foreground">
+                              ({validated.model_number.source})
+                            </span>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell className="text-muted-foreground py-2">Category</TableCell>
+                        <TableCell className="font-medium text-right py-2">
+                          {categoryValue ?? "—"}{" "}
+                          {categorySource && (
+                            <span className="text-[10px] text-muted-foreground">
+                              ({categorySource}
+                              {categoryConfidence != null
+                                ? ` · ${Math.round(categoryConfidence * 100)}%`
+                                : ""}
+                              )
+                            </span>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    </TableBody>
+                  </Table>
 
-                {aiAttrEntries.length > 0 && (
-                  <div className="mt-3 pt-2 border-t flex flex-wrap gap-1.5">
-                    {aiAttrEntries.map(([k, v]) => (
-                      <span
-                        key={k}
-                        className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px]"
-                      >
-                        <span className="text-muted-foreground">{k}:</span>
-                        <span className="font-medium">{String(v?.value ?? v)}</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
+                  {aiAttrEntries.length > 0 && (
+                    <div className="p-3 border-t flex flex-wrap gap-1.5">
+                      {aiAttrEntries.map(([k, v]) => (
+                        <Badge key={k} variant="secondary" className="font-normal">
+                          <span className="text-muted-foreground mr-1">{k}:</span>
+                          <span className="font-medium">{String(v?.value ?? v)}</span>
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
             </div>
 
             {/* Match Candidate Evidence */}
             {r.match && r.match.evidence?.length > 0 && (
-              <div className="rounded-md border p-3 text-xs">
-                <p className="font-semibold mb-1.5">
-                  Match Candidate ({r.match.decision} · Score {(r.match.score * 100).toFixed(0)}%)
-                </p>
-                <div className="flex flex-wrap gap-1.5">
+              <Card>
+                <CardHeader className="py-2.5 px-4">
+                  <CardTitle className="text-xs">
+                    Match Candidate ({r.match.decision} · Score {(r.match.score * 100).toFixed(0)}%)
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="pt-0 pb-3 px-4 flex flex-wrap gap-1.5">
                   {r.match.evidence.map((ev, i) => (
                     <Badge key={i} variant="secondary">
                       {ev}
                     </Badge>
                   ))}
-                </div>
-              </div>
+                </CardContent>
+              </Card>
             )}
 
             {/* Warnings */}
             {warnings.length > 0 && (
-              <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
-                <p className="font-semibold mb-1">Validation Warnings:</p>
-                <ul className="list-disc pl-4 space-y-0.5">
-                  {warnings.map((w, i) => (
-                    <li key={i}>{w}</li>
-                  ))}
-                </ul>
-              </div>
+              <Alert variant="destructive">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <div>
+                  <AlertTitle className="mb-1">Validation Warnings</AlertTitle>
+                  <AlertDescription>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {warnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  </AlertDescription>
+                </div>
+              </Alert>
             )}
 
             {/* Inline Edit Overrides */}
@@ -343,7 +403,8 @@ function ReviewCard({ r }: { r: ReviewTask }) {
         )}
 
         {/* Reviewer Note & Action Bar */}
-        <div className="flex flex-wrap items-center gap-2 pt-2 border-t">
+        <Separator />
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             placeholder="Reviewer note (optional)…"
             value={note}
@@ -410,9 +471,41 @@ function ReviewCard({ r }: { r: ReviewTask }) {
           </div>
         </div>
       </CardContent>
+
+      <AlertDialog
+        open={Boolean(confirmAction)}
+        onOpenChange={(open) => !open && setConfirmAction(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {confirmAction === "REJECTED"
+                ? "Reject this product review?"
+                : "Merge into existing canonical product?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirmAction === "REJECTED"
+                ? "This marks the supplier product as rejected and removes it from the pending queue."
+                : "This links the supplier offer to the matched canonical product."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                const action = confirmAction;
+                setConfirmAction(null);
+                if (action) void submitDecision(action);
+              }}
+            >
+              {confirmAction === "REJECTED" ? "Reject" : "Confirm Merge"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Card>
   );
-}
+});
 
 export default function ReviewsPage() {
   const [tab, setTab] = useState<"PENDING" | "APPROVED" | "REJECTED" | "AUDIT">("PENDING");
@@ -429,36 +522,21 @@ export default function ReviewsPage() {
         title="Human Review Queue"
         description="Compare source vs. AI proposed values, resolve variant matches, or inspect JSON."
         actions={
-          <div className="inline-flex rounded-md border bg-muted/40 p-0.5 flex-wrap">
-            {(["PENDING", "APPROVED", "REJECTED"] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setTab(st)}
-                className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${
-                  tab === st
-                    ? "bg-background shadow-sm text-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                {st === "PENDING"
-                  ? `Pending (${tab === "PENDING" ? reviews.length : "…"})`
-                  : st.charAt(0) + st.slice(1).toLowerCase()}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => setTab("AUDIT")}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors ${
-                tab === "AUDIT"
-                  ? "bg-background shadow-sm text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <History className="h-3.5 w-3.5" />
-              Audit History
-            </button>
-          </div>
+          <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)}>
+            <TabsList>
+              {(["PENDING", "APPROVED", "REJECTED"] as const).map((st) => (
+                <TabsTrigger key={st} value={st}>
+                  {st === "PENDING"
+                    ? `Pending (${tab === "PENDING" ? reviews.length : "…"})`
+                    : st.charAt(0) + st.slice(1).toLowerCase()}
+                </TabsTrigger>
+              ))}
+              <TabsTrigger value="AUDIT" className="gap-1">
+                <History className="h-3.5 w-3.5" />
+                Audit History
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
         }
       />
 
@@ -495,33 +573,33 @@ export default function ReviewsPage() {
           description="Human review decisions and approvals will be logged here."
         />
       ) : (
-        <div className="rounded-lg border bg-card overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-b bg-muted/50">
-                <th className="text-left px-3 py-2.5 font-medium">When</th>
-                <th className="text-left px-3 py-2.5 font-medium">Entity</th>
-                <th className="text-left px-3 py-2.5 font-medium">Action</th>
-                <th className="text-left px-3 py-2.5 font-medium">Note</th>
-              </tr>
-            </thead>
-            <tbody>
+        <div className="rounded-lg border bg-card overflow-hidden">
+          <Table className="text-xs">
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead className="px-3">When</TableHead>
+                <TableHead className="px-3">Entity</TableHead>
+                <TableHead className="px-3">Action</TableHead>
+                <TableHead className="px-3">Note</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {auditEvents.map((e) => (
-                <tr key={e.id} className="border-b last:border-b-0">
-                  <td className="px-3 py-2 text-muted-foreground">
+                <TableRow key={e.id}>
+                  <TableCell className="px-3 py-2 text-muted-foreground">
                     {new Date(e.created_at).toLocaleString()}
-                  </td>
-                  <td className="px-3 py-2 font-mono">
+                  </TableCell>
+                  <TableCell className="px-3 py-2 font-mono">
                     {e.entity_type}:{e.entity_id.slice(0, 8)}
-                  </td>
-                  <td className="px-3 py-2">
+                  </TableCell>
+                  <TableCell className="px-3 py-2">
                     <Badge variant="outline">{e.action}</Badge>
-                  </td>
-                  <td className="px-3 py-2 text-muted-foreground">{e.reason || "—"}</td>
-                </tr>
+                  </TableCell>
+                  <TableCell className="px-3 py-2 text-muted-foreground">{e.reason || "—"}</TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
     </div>

@@ -1,15 +1,27 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   useGetListingsQuery,
   usePublishProductMutation,
   useReconcileListingMutation,
 } from "@/store/catalogApi";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Separator } from "@/components/ui/separator";
 import { Sheet } from "@/components/ui/sheet";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -45,11 +57,25 @@ export default function ListingsPage() {
     [listings, selectedId]
   );
 
-  // Enable polling only while at least one listing is QUEUED
-  const queuedNow = listings.some((l) => l.status === "QUEUED");
-  if (queuedNow !== hasQueued) {
+  const queuedNow = useMemo(
+    () => listings.some((l) => l.status === "QUEUED"),
+    [listings]
+  );
+  useEffect(() => {
     setHasQueued(queuedNow);
-  }
+  }, [queuedNow]);
+
+  const counts = useMemo(() => {
+    let published = 0;
+    let queued = 0;
+    let failed = 0;
+    for (const l of listings) {
+      if (l.status === "PUBLISHED") published += 1;
+      else if (l.status === "QUEUED") queued += 1;
+      else if (l.status === "FAILED" || l.status === "VALIDATION_FAILED") failed += 1;
+    }
+    return { total: listings.length, published, queued, failed };
+  }, [listings]);
 
   const filtered = useMemo(() => {
     if (channelFilter === "ALL") return listings;
@@ -86,29 +112,67 @@ export default function ListingsPage() {
         title="Marketplace Listings"
         description="Track channel validation, external listing IDs, and remote status reconciliation."
         actions={
-          <div className="inline-flex rounded-md border bg-muted/40 p-0.5 flex-wrap">
-            {[
-              { key: "ALL", label: "All Channels" },
-              { key: "amazon_sandbox", label: "Amazon" },
-              { key: "shopify_sandbox", label: "Shopify" },
-              { key: "flipkart_sandbox", label: "Flipkart" },
-            ].map((c) => (
-              <button
-                key={c.key}
-                type="button"
-                onClick={() => setChannelFilter(c.key)}
-                className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${
-                  channelFilter === c.key
-                    ? "bg-background shadow-sm text-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                {c.label}
-              </button>
-            ))}
-          </div>
+          <Tabs value={channelFilter} onValueChange={setChannelFilter}>
+            <TabsList>
+              {[
+                { key: "ALL", label: "All Channels" },
+                { key: "amazon_sandbox", label: "Amazon" },
+                { key: "shopify_sandbox", label: "Shopify" },
+                { key: "flipkart_sandbox", label: "Flipkart" },
+              ].map((c) => (
+                <TabsTrigger key={c.key} value={c.key}>
+                  {c.label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
         }
       />
+
+      {!isLoading && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <Card>
+            <CardHeader className="pb-1 pt-3 px-4">
+              <CardTitle className="text-xs font-medium text-muted-foreground">
+                Total Listings
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pb-3 px-4 text-2xl font-bold tabular-nums">
+              {counts.total}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-1 pt-3 px-4">
+              <CardTitle className="text-xs font-medium text-muted-foreground">
+                Published
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pb-3 px-4 text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+              {counts.published}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-1 pt-3 px-4">
+              <CardTitle className="text-xs font-medium text-muted-foreground">
+                Queued
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pb-3 px-4 text-2xl font-bold tabular-nums text-amber-600 dark:text-amber-400">
+              {counts.queued}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-1 pt-3 px-4">
+              <CardTitle className="text-xs font-medium text-muted-foreground">
+                Failed / Validation
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pb-3 px-4 text-2xl font-bold tabular-nums text-destructive">
+              {counts.failed}
+            </CardContent>
+          </Card>
+        </div>
+      )}
 
       {isLoading ? (
         <div className="space-y-2">
@@ -123,37 +187,37 @@ export default function ListingsPage() {
           description="Approve and publish a canonical product from the Products page."
         />
       ) : (
-        <div className="rounded-lg border bg-card overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b bg-muted/50">
-                <th className="text-left px-4 py-3 font-medium">Product</th>
-                <th className="text-left px-4 py-3 font-medium">Channel</th>
-                <th className="text-left px-4 py-3 font-medium">External ID</th>
-                <th className="text-left px-4 py-3 font-medium">Status</th>
-                <th className="text-left px-4 py-3 font-medium">Error</th>
-                <th className="px-4 py-3" />
-              </tr>
-            </thead>
-            <tbody>
+        <div className="rounded-lg border bg-card overflow-hidden">
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead>Product</TableHead>
+                <TableHead>Channel</TableHead>
+                <TableHead>External ID</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Error</TableHead>
+                <TableHead />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {filtered.map((l) => (
-                <tr
+                <TableRow
                   key={l.id}
                   onClick={() => setSelectedId(l.id)}
-                  className="border-b last:border-b-0 hover:bg-muted/30 cursor-pointer"
+                  className="cursor-pointer"
                 >
-                  <td className="px-4 py-3 font-medium">{l.canonical_title}</td>
-                  <td className="px-4 py-3 font-mono text-xs">{l.channel}</td>
-                  <td className="px-4 py-3 font-mono text-xs">
+                  <TableCell className="font-medium">{l.canonical_title}</TableCell>
+                  <TableCell className="font-mono text-xs">{l.channel}</TableCell>
+                  <TableCell className="font-mono text-xs">
                     {l.external_listing_id ?? "—"}
-                  </td>
-                  <td className="px-4 py-3">
+                  </TableCell>
+                  <TableCell>
                     <Badge variant={statusVariant(l.status) as any}>{l.status}</Badge>
-                  </td>
-                  <td className="px-4 py-3 text-xs text-destructive max-w-xs truncate">
+                  </TableCell>
+                  <TableCell className="text-xs text-destructive max-w-xs truncate">
                     {l.error_message ?? "—"}
-                  </td>
-                  <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                  </TableCell>
+                  <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
                     <div className="inline-flex items-center gap-1.5">
                       {(l.status === "FAILED" || l.status === "VALIDATION_FAILED") && (
                         <Button
@@ -178,11 +242,11 @@ export default function ListingsPage() {
                         </Button>
                       )}
                     </div>
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
 
@@ -200,14 +264,75 @@ export default function ListingsPage() {
                 Updated {new Date(selected.updated_at).toLocaleString()}
               </span>
             </div>
+            <Separator />
             {selected.error_message && (
-              <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-destructive">
-                {selected.error_message}
-              </div>
+              <Alert variant="destructive">
+                <div>
+                  <AlertTitle>Publishing Error</AlertTitle>
+                  <AlertDescription>{selected.error_message}</AlertDescription>
+                </div>
+              </Alert>
             )}
-            <pre className="bg-muted/50 p-3 rounded-md overflow-x-auto">
-              {JSON.stringify(selected, null, 2)}
-            </pre>
+            <Card>
+              <CardHeader className="py-3 px-4">
+                <CardTitle className="text-xs uppercase tracking-wide text-muted-foreground">
+                  Listing Metadata
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="p-0">
+                <Table className="text-xs">
+                  <TableBody>
+                    <TableRow>
+                      <TableCell className="text-muted-foreground py-2">Channel</TableCell>
+                      <TableCell className="font-mono text-right py-2">{selected.channel}</TableCell>
+                    </TableRow>
+                    <TableRow>
+                      <TableCell className="text-muted-foreground py-2">External ID</TableCell>
+                      <TableCell className="font-mono text-right py-2">
+                        {selected.external_listing_id ?? "—"}
+                      </TableCell>
+                    </TableRow>
+                    <TableRow>
+                      <TableCell className="text-muted-foreground py-2">Brand</TableCell>
+                      <TableCell className="text-right py-2">{selected.brand ?? "—"}</TableCell>
+                    </TableRow>
+                    <TableRow>
+                      <TableCell className="text-muted-foreground py-2">Published At</TableCell>
+                      <TableCell className="text-right py-2">
+                        {selected.published_at
+                          ? new Date(selected.published_at).toLocaleString()
+                          : "—"}
+                      </TableCell>
+                    </TableRow>
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+            <div className="flex justify-end gap-2">
+              {(selected.status === "FAILED" || selected.status === "VALIDATION_FAILED") && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={pendingId === selected.id}
+                  onClick={() =>
+                    handleRetryPublish(selected.canonical_product_id, selected.channel, selected.id)
+                  }
+                >
+                  <RefreshCw className="h-3.5 w-3.5 mr-1" />
+                  Retry Publish
+                </Button>
+              )}
+              {selected.external_listing_id && (
+                <Button
+                  size="sm"
+                  disabled={pendingId === selected.id}
+                  onClick={() => handleReconcile(selected.id)}
+                >
+                  <RefreshCw className="h-3.5 w-3.5 mr-1" />
+                  Reconcile Status
+                </Button>
+              )}
+            </div>
           </div>
         )}
       </Sheet>

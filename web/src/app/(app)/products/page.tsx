@@ -11,8 +11,25 @@ import {
 } from "@/store/catalogApi";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Sheet } from "@/components/ui/sheet";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -45,9 +62,14 @@ export default function ProductsPage() {
   const [page, setPage] = useState(0);
   const PAGE_SIZE = 25;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [drawerProduct, setDrawerProduct] = useState<CanonicalProduct | null>(null);
+  const [drawerProductId, setDrawerProductId] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [bulkApproving, setBulkApproving] = useState(false);
+
+  const drawerProduct = useMemo(
+    () => products.find((p) => p.id === drawerProductId) ?? null,
+    [products, drawerProductId]
+  );
 
   const filtered = useMemo(() => {
     return products.filter((p) => {
@@ -80,17 +102,18 @@ export default function ProductsPage() {
   async function handleBulkApprove() {
     setBulkApproving(true);
     let ok = 0;
-    let failed = 0;
+    const failedIds = new Set<string>();
     for (const id of selectedIds) {
       try {
         await approveProduct(id).unwrap();
         ok += 1;
       } catch {
-        failed += 1;
+        failedIds.add(id);
       }
     }
     setBulkApproving(false);
-    setSelectedIds(new Set());
+    setSelectedIds(failedIds);
+    const failed = failedIds.size;
     if (ok > 0 && failed === 0) toast.success(`Approved ${ok} product(s)`);
     else if (ok > 0 && failed > 0) toast.warning(`Approved ${ok} product(s), ${failed} failed`);
     else if (failed > 0) toast.error(`Failed to approve ${failed} product(s)`);
@@ -148,26 +171,28 @@ export default function ProductsPage() {
           <Input
             placeholder="Search title, brand, model…"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(0);
+            }}
             className="pl-9 h-9"
           />
         </div>
-        <div className="inline-flex rounded-md border bg-muted/40 p-0.5 flex-wrap">
-          {["ALL", "READY_FOR_APPROVAL", "NEEDS_REVIEW", "APPROVED", "REJECTED"].map((st) => (
-            <button
-              key={st}
-              type="button"
-              onClick={() => setStatusFilter(st)}
-              className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${
-                statusFilter === st
-                  ? "bg-background shadow-sm text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {st === "ALL" ? "All" : st.replace(/_/g, " ")}
-            </button>
-          ))}
-        </div>
+        <Tabs
+          value={statusFilter}
+          onValueChange={(v) => {
+            setStatusFilter(v);
+            setPage(0);
+          }}
+        >
+          <TabsList>
+            {["ALL", "READY_FOR_APPROVAL", "NEEDS_REVIEW", "APPROVED", "REJECTED"].map((st) => (
+              <TabsTrigger key={st} value={st}>
+                {st === "ALL" ? "All" : st.replace(/_/g, " ")}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
         {canManageCatalog && selectedIds.size > 0 && (
           <Button size="sm" onClick={handleBulkApprove} disabled={bulkApproving} className="ml-auto">
             <Check className="h-3.5 w-3.5 mr-1" />
@@ -196,49 +221,49 @@ export default function ProductsPage() {
           }
         />
       ) : (
-        <div className="rounded-lg border bg-card overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b bg-muted/50">
-                <th className="w-10 px-3 py-3" />
-                <th className="text-left px-4 py-3 font-medium">Title</th>
-                <th className="text-left px-4 py-3 font-medium">Brand / Model</th>
-                <th className="text-right px-4 py-3 font-medium">Quality</th>
-                <th className="text-right px-4 py-3 font-medium">Offers</th>
-                <th className="text-left px-4 py-3 font-medium">Status</th>
-                <th className="text-right px-4 py-3 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
+        <div className="rounded-lg border bg-card overflow-hidden">
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead className="w-10 px-3" />
+                <TableHead>Title</TableHead>
+                <TableHead>Brand / Model</TableHead>
+                <TableHead className="text-right">Quality</TableHead>
+                <TableHead className="text-right">Offers</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {pagedProducts.map((p) => (
-                <tr
+                <TableRow
                   key={p.id}
-                  onClick={() => setDrawerProduct(p)}
-                  className="border-b last:border-b-0 hover:bg-muted/30 cursor-pointer"
+                  onClick={() => setDrawerProductId(p.id)}
+                  className="cursor-pointer"
                 >
-                  <td className="px-3 py-3" onClick={(e) => e.stopPropagation()}>
+                  <TableCell className="px-3" onClick={(e) => e.stopPropagation()}>
                     {canManageCatalog && (
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         aria-label={`Select ${p.canonical_title}`}
                         checked={selectedIds.has(p.id)}
-                        onChange={() => toggleSelect(p.id)}
-                        className="rounded border-input"
+                        onCheckedChange={() => toggleSelect(p.id)}
                       />
                     )}
-                  </td>
-                  <td className="px-4 py-3 font-medium max-w-xs truncate">{p.canonical_title}</td>
-                  <td className="px-4 py-3 text-muted-foreground text-xs">
+                  </TableCell>
+                  <TableCell className="font-medium max-w-xs truncate">
+                    {p.canonical_title}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground text-xs">
                     {[p.brand, p.model].filter(Boolean).join(" · ") || "—"}
-                  </td>
-                  <td className="px-4 py-3 text-right tabular-nums font-medium">
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums font-medium">
                     {p.quality_score}/100
-                  </td>
-                  <td className="px-4 py-3 text-right tabular-nums">{p.offer_count}</td>
-                  <td className="px-4 py-3">
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{p.offer_count}</TableCell>
+                  <TableCell>
                     <Badge variant={statusVariant(p.status) as any}>{p.status}</Badge>
-                  </td>
-                  <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                  </TableCell>
+                  <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
                     {canManageCatalog && (
                       <div className="inline-flex items-center gap-1.5">
                         {p.status !== "APPROVED" && p.status !== "REJECTED" && (
@@ -254,21 +279,27 @@ export default function ProductsPage() {
                         )}
                         {p.status === "APPROVED" && (
                           <>
-                            <select
-                              aria-label={`Target channel for ${p.canonical_title}`}
+                            <Select
                               value={channelByProduct[p.id] || "amazon_sandbox"}
-                              onChange={(e) =>
+                              onValueChange={(val) =>
                                 setChannelByProduct((prev) => ({
                                   ...prev,
-                                  [p.id]: e.target.value,
+                                  [p.id]: val,
                                 }))
                               }
-                              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
                             >
-                              <option value="amazon_sandbox">Amazon Sandbox</option>
-                              <option value="shopify_sandbox">Shopify Sandbox</option>
-                              <option value="flipkart_sandbox">Flipkart Sandbox</option>
-                            </select>
+                              <SelectTrigger
+                                aria-label={`Target channel for ${p.canonical_title}`}
+                                className="h-8 w-[145px] text-xs"
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="amazon_sandbox">Amazon Sandbox</SelectItem>
+                                <SelectItem value="shopify_sandbox">Shopify Sandbox</SelectItem>
+                                <SelectItem value="flipkart_sandbox">Flipkart Sandbox</SelectItem>
+                              </SelectContent>
+                            </Select>
                             <Button
                               size="sm"
                               disabled={pendingId === p.id}
@@ -281,11 +312,11 @@ export default function ProductsPage() {
                         )}
                       </div>
                     )}
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
           {totalPages > 1 && (
             <div className="flex items-center justify-between px-4 py-2.5 border-t text-xs text-muted-foreground">
               <span>
@@ -317,7 +348,7 @@ export default function ProductsPage() {
       {/* Slide-Over Product Detail Drawer */}
       <Sheet
         open={Boolean(drawerProduct)}
-        onClose={() => setDrawerProduct(null)}
+        onClose={() => setDrawerProductId(null)}
         title={drawerProduct?.canonical_title ?? ""}
         subtitle={[drawerProduct?.brand, drawerProduct?.model, drawerProduct?.category_path]
           .filter(Boolean)

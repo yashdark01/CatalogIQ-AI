@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
 import {
@@ -9,11 +9,29 @@ import {
   useGetImportsQuery,
   useRetryImportMutation,
 } from "@/store/catalogApi";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { FileSpreadsheet, Plus, RefreshCw, Ban, Trash2 } from "lucide-react";
 
 function statusVariant(status: string) {
@@ -37,11 +55,23 @@ function statusVariant(status: string) {
 }
 
 export default function ImportsListPage() {
-  const { data: jobs = [], isLoading } = useGetImportsQuery();
+  const [hasActive, setHasActive] = useState(false);
+  const { data: jobs = [], isLoading } = useGetImportsQuery(undefined, {
+    pollingInterval: hasActive ? 3000 : 0,
+  });
   const [retryImport] = useRetryImportMutation();
   const [cancelImport] = useCancelImportMutation();
   const [deleteImport] = useDeleteImportMutation();
   const [pendingId, setPendingId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; filename: string } | null>(null);
+
+  const activeNow = useMemo(
+    () => jobs.some((j) => j.status === "QUEUED" || j.status === "PROCESSING"),
+    [jobs]
+  );
+  useEffect(() => {
+    setHasActive(activeNow);
+  }, [activeNow]);
 
   async function handleRetry(id: string) {
     setPendingId(id);
@@ -67,10 +97,7 @@ export default function ImportsListPage() {
     }
   }
 
-  async function handleDelete(id: string, filename: string) {
-    if (!window.confirm(`Delete import "${filename}"? This cannot be undone.`)) {
-      return;
-    }
+  async function confirmDelete(id: string) {
     setPendingId(id);
     try {
       await deleteImport(id).unwrap();
@@ -118,35 +145,35 @@ export default function ImportsListPage() {
           }
         />
       ) : (
-        <div className="rounded-lg border bg-card overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b bg-muted/50">
-                <th className="text-left px-4 py-3 font-medium">File</th>
-                <th className="text-left px-4 py-3 font-medium">Status</th>
-                <th className="text-right px-4 py-3 font-medium">Rows</th>
-                <th className="text-right px-4 py-3 font-medium">Failed</th>
-                <th className="text-left px-4 py-3 font-medium">Created</th>
-                <th className="text-right px-4 py-3 font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
+        <div className="rounded-lg border bg-card overflow-hidden">
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead>File</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="text-right">Rows</TableHead>
+                <TableHead className="text-right">Failed</TableHead>
+                <TableHead>Created</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {jobs.map((j) => (
-                <tr key={j.id} className="border-b last:border-b-0 hover:bg-muted/30">
-                  <td className="px-4 py-3 font-medium">{j.filename}</td>
-                  <td className="px-4 py-3">
+                <TableRow key={j.id}>
+                  <TableCell className="font-medium">{j.filename}</TableCell>
+                  <TableCell>
                     <Badge variant={statusVariant(j.status) as any}>{j.status}</Badge>
-                  </td>
-                  <td className="px-4 py-3 text-right tabular-nums">
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
                     {j.processed_rows} / {j.total_rows}
-                  </td>
-                  <td className="px-4 py-3 text-right tabular-nums text-destructive">
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums text-destructive">
                     {j.failed_rows}
-                  </td>
-                  <td className="px-4 py-3 text-muted-foreground text-xs">
+                  </TableCell>
+                  <TableCell className="text-muted-foreground text-xs">
                     {new Date(j.created_at).toLocaleString()}
-                  </td>
-                  <td className="px-4 py-3 text-right">
+                  </TableCell>
+                  <TableCell className="text-right">
                     <div className="inline-flex items-center gap-1">
                       {(j.status === "QUEUED" || j.status === "PROCESSING") && (
                         <Button
@@ -181,7 +208,7 @@ export default function ImportsListPage() {
                           title="Delete"
                           aria-label={`Delete ${j.filename}`}
                           disabled={pendingId === j.id}
-                          onClick={() => handleDelete(j.id, j.filename)}
+                          onClick={() => setDeleteTarget({ id: j.id, filename: j.filename })}
                         >
                           <Trash2 className="h-3.5 w-3.5 text-destructive" />
                         </Button>
@@ -192,13 +219,40 @@ export default function ImportsListPage() {
                         </Button>
                       </Link>
                     </div>
-                  </td>
-                </tr>
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
       )}
+
+      <AlertDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => !open && setDeleteTarget(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete import job?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Delete &ldquo;{deleteTarget?.filename}&rdquo;? This permanently removes the import job
+              and its associated rows and cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                const target = deleteTarget;
+                setDeleteTarget(null);
+                if (target) void confirmDelete(target.id);
+              }}
+            >
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
