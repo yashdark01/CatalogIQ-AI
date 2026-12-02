@@ -255,11 +255,11 @@ async def match_supplier_product(
                 "attributes": attr_sim,
             }
         )
-        # Boost when brand + model + high title agree, or brand + very high semantic similarity
+        # Boost when brand + model + high title agree; without model match, cap boost in REVIEW range
         if brand_match and model_match and title_sim >= 0.7:
             s = max(s, 0.95)
         elif brand_match and vector_sim >= 0.90:
-            s = max(s, 0.90)
+            s = max(s, 0.85)
 
         if s > best_score:
             best_score = s
