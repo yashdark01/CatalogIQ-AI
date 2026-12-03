@@ -70,7 +70,7 @@ services:
     build:
       context: ./api
       dockerfile: Dockerfile
-    command: ["uv", "run", "alembic", "upgrade", "head"]
+    command: ["alembic", "upgrade", "head"]
     env_file:
       - .env
     networks:
@@ -114,7 +114,7 @@ services:
     build:
       context: ./api
       dockerfile: Dockerfile
-    command: ["uv", "run", "python", "-m", "app.worker"]
+    command: ["python", "-m", "app.worker"]
     env_file:
       - .env
     networks:

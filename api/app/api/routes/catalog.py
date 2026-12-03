@@ -444,10 +444,10 @@ async def create_import(
         idempotency_key=idem_key,
     )
     tenant_id = user.tenant_id
-    db.add(job)
-    await db.flush()
-    outbox_enqueue_import(db, job.id, tenant_id)
     try:
+        db.add(job)
+        await db.flush()
+        outbox_enqueue_import(db, job.id, tenant_id)
         await db.commit()
     except IntegrityError:
         await db.rollback()

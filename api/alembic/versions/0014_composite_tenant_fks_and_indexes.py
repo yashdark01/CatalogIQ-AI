@@ -89,38 +89,36 @@ def upgrade() -> None:
         ["tenant_id", "id"],
     )
 
-    # Composite query indexes
+    # Composite query indexes (ix_supplier_offers_tenant_canonical already created in 0004)
     op.create_index(
         "ix_review_tasks_tenant_status_created",
         "review_tasks",
         ["tenant_id", "status", "created_at"],
+        if_not_exists=True,
     )
     op.create_index(
         "ix_supplier_products_tenant_supplier_created",
         "supplier_products",
         ["tenant_id", "supplier_id", "created_at"],
-    )
-    op.create_index(
-        "ix_supplier_offers_tenant_canonical",
-        "supplier_offers",
-        ["tenant_id", "canonical_product_id"],
+        if_not_exists=True,
     )
     op.create_index(
         "ix_audit_events_tenant_entity_created",
         "audit_events",
         ["tenant_id", "entity_id", "created_at"],
+        if_not_exists=True,
     )
     op.create_index(
         "ix_channel_listings_tenant_status_updated",
         "channel_listings",
         ["tenant_id", "status", "updated_at"],
+        if_not_exists=True,
     )
 
 
 def downgrade() -> None:
     op.drop_index("ix_channel_listings_tenant_status_updated", table_name="channel_listings")
     op.drop_index("ix_audit_events_tenant_entity_created", table_name="audit_events")
-    op.drop_index("ix_supplier_offers_tenant_canonical", table_name="supplier_offers")
     op.drop_index("ix_supplier_products_tenant_supplier_created", table_name="supplier_products")
     op.drop_index("ix_review_tasks_tenant_status_created", table_name="review_tasks")
 

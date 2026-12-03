@@ -61,14 +61,16 @@ def test_parser_streams_json_arrays_and_enforces_magic_and_xlsx_limits():
     with pytest.raises(FileParseError, match="not a valid XLSX"):
         list(read_stream_batches(io.BytesIO(b"a,b\n1,2\n"), "fake.xlsx"))
 
-    # Encrypted XLSX flag -> rejected
+    # Encrypted XLSX flag -> rejected (set encryption bit in ZIP central directory)
     enc_buf = io.BytesIO()
     with zipfile.ZipFile(enc_buf, "w") as zf:
-        zi = zipfile.ZipInfo("xl/workbook.xml")
-        zi.flag_bits |= 0x1
-        zf.writestr(zi, b"<workbook/>")
+        zf.writestr(zipfile.ZipInfo("xl/workbook.xml"), b"<workbook/>")
+    raw_enc = bytearray(enc_buf.getvalue())
+    cd_idx = raw_enc.find(b"PK\x01\x02")
+    assert cd_idx != -1
+    raw_enc[cd_idx + 8] |= 0x1
     with pytest.raises(FileParseError, match="Encrypted"):
-        list(read_stream_batches(io.BytesIO(enc_buf.getvalue()), "enc.xlsx"))
+        list(read_stream_batches(io.BytesIO(bytes(raw_enc)), "enc.xlsx"))
 
 
 @pytest.mark.asyncio

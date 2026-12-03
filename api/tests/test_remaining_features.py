@@ -37,12 +37,14 @@ async def test_remaining_composite_tenant_fks_enforced(db: AsyncSession):
     cp2 = CanonicalProduct(tenant_id=t2.id, canonical_title="T2 Product", status="APPROVED")
     db.add(cp2)
     await db.commit()
+    t1_id = t1.id
+    cp2_id = cp2.id
 
     # Cross-tenant ProductIdentifier under t1 pointing to t2's CanonicalProduct -> IntegrityError
     db.add(
         ProductIdentifier(
-            tenant_id=t1.id,
-            canonical_product_id=cp2.id,
+            tenant_id=t1_id,
+            canonical_product_id=cp2_id,
             identifier_type="BARCODE",
             identifier_value="1234567890123",
         )
@@ -54,8 +56,8 @@ async def test_remaining_composite_tenant_fks_enforced(db: AsyncSession):
     # Cross-tenant ChannelListing under t1 pointing to t2's CanonicalProduct -> IntegrityError
     db.add(
         ChannelListing(
-            tenant_id=t1.id,
-            canonical_product_id=cp2.id,
+            tenant_id=t1_id,
+            canonical_product_id=cp2_id,
             channel="amazon_sandbox",
             status="QUEUED",
         )

@@ -48,6 +48,9 @@ def _cookie_for(user) -> dict[str, str]:
 async def test_outbox_persists_atomically_and_dispatches_after_redis_recovery(
     db: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ):
+    # Clear any pending outbox rows left by earlier API tests in the shared session DB
+    await publish_pending_outbox_batch(session_factory=TestSession, batch_size=200)
+
     t = await _make_tenant(db, "Outbox Tenant")
     u = await _make_user(db, t.id, role="tenant_admin")
     sup = await _make_supplier(db, t.id, "Outbox Sup")
