@@ -46,8 +46,8 @@ The API test suite runs against `catalogue_test` in Postgres alongside Redis and
 # Ensure containers are up
 make up-d
 
-# Run all 101 core tests (use localhost in .env for DATABASE_URL, REDIS_URL, S3_ENDPOINT when running on host)
-cd api && uv run pytest -v --ignore=tests/test_ai_eval.py
+# Run all 132 collected tests including offline AI evaluations (use localhost in .env for DATABASE_URL, REDIS_URL, S3_ENDPOINT when running on host)
+cd api && uv run pytest -v
 
 # Run 3-level AI evaluation (Node, Workflow, Application)
 cd api && uv run python -m app.scripts.eval_ai --mode offline
@@ -56,8 +56,14 @@ cd api && uv run python -m app.scripts.eval_ai --mode offline
 cd api && uv run python -m app.scripts.benchmark_import
 ```
 
-### Test Coverage Breakdown (100+ Tests)
-- `tests/test_api_crud_matrix.py`: 40 test cases covering all endpoints, unauthenticated `401` checks, RBAC `403`, cross-tenant `404`, validation `422`, state-machine `409`, and cascade delete.
+### Test Coverage Breakdown (132 Collected Cases)
+- `tests/test_remaining_features.py`: Remaining composite tenant FKs, mapping preview & rollback activation, offer lifecycle update, product family assignment, bulk row rerun, SSRF-safe scheduled feed sync, single-use password reset tokens, and OpenAPI schema determinism.
+- `tests/test_phase5_platform_enhancements.py`: Admin user/membership management, tenant-scoped DLQ replay, catalog search & taxonomy endpoint, retention purge worker, and preferred/landed-cost offer selection.
+- `tests/test_phase0_rbac_isolation.py`: Supplier-operator isolation across tenant-wide routes, RBAC matrix, custom `COOKIE_NAME`, JTI revocation, `/livez`/`/metrics` protection, and log redaction.
+- `tests/test_phase1_outbox_pel_publish.py`: Transactional outbox durability across Redis outage/recovery, retry-before-`XACK` ordering, `XAUTOCLAIM` PEL recovery, deterministic offer selection, and `UNKNOWN_OUTCOME` publish reconciliation.
+- `tests/test_phase2_ai_grounding_matching.py`: Evidence budget truncation alignment, scattered-token/category-leaf grounding rejection, prompt/schema cache invalidation, embedding vector space separation, and unit-normalized attribute/variant comparison.
+- `tests/test_phase3_upload_db_scale.py`: Streaming `/catalog/inspect` upload cap, strict multi-supplier confirm validation, streaming JSON arrays, XLSX/binary safety, CSV formula neutralization, composite tenant FKs, delete audit + S3 cleanup, and constant-query-count pagination.
+- `tests/test_api_crud_matrix.py`: 40 test cases covering endpoints, unauthenticated `401` checks, RBAC `403`, cross-tenant `404`, validation `422`, state-machine `409`, and cascade delete.
 - `tests/test_hardening_review_fixes.py`: Mapping approval invalid-field blocking, AI category evidence validation, mapping reject authorization, startup `validate_production_settings()`, ranked >100 candidate retrieval, concurrent mapping profile versioning, streaming `spool_upload_file`, and full failed-rows CSV export.
 - `tests/test_ai_hardening_and_hybrid_matching.py`: `include_raw=True` token accounting, LLM failure cache isolation, strict `attributes` provenance, 384-dim embeddings & hybrid scorer, `/metrics/prometheus`, and production 500 error redaction.
 - `tests/test_phase1_security_correctness.py`: Fuzzy matching thresholds, AI evidence value grounding, and `supplier_operator` membership scoping.
@@ -69,9 +75,10 @@ cd api && uv run python -m app.scripts.benchmark_import
 
 ### CI/CD Pipeline
 GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) runs on pushes and PRs to `main`:
-- `api-test`: `pgvector/pgvector:pg16` + Redis 7 services, MinIO container, `compileall`, `uv run pytest -v --ignore=tests/test_ai_eval.py` (LLM evals are excluded from CI and run locally), and `benchmark_import`.
-- `web-check`: `npm install`, `npx tsc --noEmit`, `npm run lint` (configured via `web/.eslintrc.json`), and `npm run build`.
-- `docker-build`: `cp .env.example .env` + `docker compose build`.
+- `api-test`: `pgvector/pgvector:pg16` + Redis 7 services, MinIO container, `compileall`, `ruff`, `mypy`, fresh-DB `alembic upgrade head && alembic check`, full `uv run pytest -v` (including offline `test_ai_eval.py`), and `benchmark_import`.
+- `web-check`: `npm ci` (when lockfile present), `npx tsc --noEmit`, `npm run lint`, `vitest run`, and `npm run build`.
+- `security-scan`: `gitleaks` secret scan and `pip-audit` Python dependency audit.
+- `docker-build`: `docker compose config -q`, `docker compose -f docker-compose.prod.yml config -q`, and `docker compose build`.
 
 ---
 
@@ -79,8 +86,8 @@ GitHub Actions ([.github/workflows/main.yml](../.github/workflows/main.yml)) run
 
 Before deploying to a live production environment, complete the following hardening steps:
 
-1. **HTTPS & Cookie Security:** Set `ENV=production` and `COOKIE_SECURE=true` behind TLS termination (enforced automatically at startup via `validate_production_settings()` in `main.py` and `worker.py`).
-2. **Secrets Rotation:** Replace all dev defaults (`JWT_SECRET` >= 32 bytes, Postgres, MinIO, seed passwords).
+1. **HTTPS & Cookie Security:** Set `ENV=production`, `COOKIE_SECURE=true`, `INTERNAL_METRICS_TOKEN`, and `ALLOW_HASH_EMBEDDINGS=false` behind TLS termination (`docker-compose.prod.yml` + `infra/Caddyfile`, enforced at startup via `validate_production_settings()`).
+2. **Secrets Rotation:** Replace all dev defaults (`JWT_SECRET` >= 32 bytes, `INTERNAL_METRICS_TOKEN`, Postgres, MinIO, seed passwords).
 3. **Live Channel Adapters:** Replace `amazon_sandbox`, `shopify_sandbox`, and `flipkart_sandbox` in `api/app/services/channels.py` with authenticated production API clients.
-4. **Database Migrations:** Enforce Alembic migrations (`make migrate`, up to `0010_hybrid_matching.py`) for all schema changes rather than `Base.metadata.create_all`.
+4. **Database Migrations & Backups:** Enforce Alembic migrations via the dedicated `migrate` release job (`0001` through `0014+`) and schedule regular `infra/backup_restore.sh backup` runs with periodic restore drills.
 5. **Rate Limiting & Observability:** Add rate limiting on login/upload endpoints, automated Postgres/MinIO backups, Prometheus scraping on `/metrics/prometheus`, worker dead-letter alerting (`dlq_depths` on `/metrics`), and centralized log/metric collection.

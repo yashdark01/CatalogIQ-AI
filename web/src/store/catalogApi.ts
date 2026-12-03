@@ -231,7 +231,7 @@ export const catalogApi = createApi({
   baseQuery,
   refetchOnFocus: true,
   refetchOnReconnect: true,
-  tagTypes: ["Supplier", "ImportJob", "Me", "Product", "Review", "Listing", "Audit"],
+  tagTypes: ["Supplier", "ImportJob", "Me", "Product", "Review", "Listing", "Audit", "Admin"],
   endpoints: (builder) => ({
     getMe: builder.query<User, void>({
       query: () => "/auth/me",
@@ -491,6 +491,52 @@ export const catalogApi = createApi({
       }),
       invalidatesTags: ["Supplier", "Audit"],
     }),
+    getAdminUsers: builder.query<
+      { id: string; email: string; role: string; is_active: boolean; supplier_ids: string[]; created_at: string }[],
+      void
+    >({
+      query: () => "/admin/users",
+      providesTags: ["Admin"],
+    }),
+    createAdminUser: builder.mutation<
+      any,
+      { email: string; password: string; role: string; supplier_ids?: string[] }
+    >({
+      query: (body) => ({ url: "/admin/users", method: "POST", body }),
+      invalidatesTags: ["Admin"],
+    }),
+    updateAdminUser: builder.mutation<
+      any,
+      { id: string; role?: string; is_active?: boolean; revoke_sessions?: boolean }
+    >({
+      query: ({ id, ...body }) => ({ url: `/admin/users/${id}`, method: "PATCH", body }),
+      invalidatesTags: ["Admin"],
+    }),
+    getTenantSettings: builder.query<
+      { id: string; name: string; slug: string | null; ai_monthly_budget_usd: number | null; source_retention_days: number },
+      void
+    >({
+      query: () => "/admin/tenant/settings",
+      providesTags: ["Admin"],
+    }),
+    updateTenantSettings: builder.mutation<
+      any,
+      { slug?: string; ai_monthly_budget_usd?: number; source_retention_days?: number }
+    >({
+      query: (body) => ({ url: "/admin/tenant/settings", method: "PATCH", body }),
+      invalidatesTags: ["Admin"],
+    }),
+    getDlqEntries: builder.query<
+      { dlq_key: string; msg_id: string; aggregate_id: string; error_class: string; error: string; attempt: string; failed_at: string }[],
+      void
+    >({
+      query: () => "/admin/dlq",
+      providesTags: ["Admin"],
+    }),
+    replayDlqEntry: builder.mutation<any, { dlq_key: string; msg_id: string }>({
+      query: (body) => ({ url: "/admin/dlq/replay", method: "POST", body }),
+      invalidatesTags: ["Admin", "ImportJob"],
+    }),
   }),
 });
 
@@ -528,4 +574,11 @@ export const {
   useSuggestMappingsMutation,
   useUpdateMappingRunMutation,
   useApproveMappingRunMutation,
+  useGetAdminUsersQuery,
+  useCreateAdminUserMutation,
+  useUpdateAdminUserMutation,
+  useGetTenantSettingsQuery,
+  useUpdateTenantSettingsMutation,
+  useGetDlqEntriesQuery,
+  useReplayDlqEntryMutation,
 } = catalogApi;

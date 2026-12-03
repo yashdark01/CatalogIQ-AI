@@ -19,6 +19,12 @@ class Settings(BaseSettings):
     COOKIE_NAME: str = "catalogue_session"
     COOKIE_SECURE: bool = False
     JWT_EXPIRE_HOURS: int = 12
+    JWT_ISSUER: str = "catalogiq-api"
+    JWT_AUDIENCE: str = "catalogiq-web"
+    CORS_ORIGINS: list[str] = ["http://localhost:3000"]
+    INTERNAL_METRICS_TOKEN: str = ""
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 60
 
     MAX_UPLOAD_BYTES: int = 20_000_000
 
@@ -34,6 +40,7 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: str = ""
     GOOGLE_API_KEY: str = ""
     AI_TIMEOUT_SECONDS: int = 30
+    ALLOW_HASH_EMBEDDINGS: bool = True
 
 
 settings = Settings()

@@ -10,7 +10,11 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import IMPORT_ALLOWED_ROLES, get_current_user, require_supplier_access
+from app.api.deps import (
+    get_current_user,
+    require_permission,
+    require_supplier_access,
+)
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.storage import download_to_temp_file, spool_upload_file
@@ -76,10 +80,9 @@ async def suggest_mappings(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if user.role not in IMPORT_ALLOWED_ROLES:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+    require_permission(user, "mapping_runs.write")
     if supplier_id:
-        await require_supplier_access(supplier_id, user, db)
+        await require_supplier_access(supplier_id, user, db, verify_exists=True)
 
     spooled = None
     filename: str
@@ -164,6 +167,7 @@ async def get_mapping_run(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    require_permission(user, "mapping_runs.read")
     run = (
         await db.execute(
             select(ImportMappingRun).where(
@@ -187,8 +191,7 @@ async def update_mapping_run(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if user.role not in IMPORT_ALLOWED_ROLES:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+    require_permission(user, "mapping_runs.write")
     run = (
         await db.execute(
             select(ImportMappingRun).where(
@@ -221,8 +224,7 @@ async def approve_mapping_run(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if user.role not in IMPORT_ALLOWED_ROLES:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+    require_permission(user, "mapping_runs.write")
     run = (
         await db.execute(
             select(ImportMappingRun).where(
@@ -345,8 +347,7 @@ async def reject_mapping_run(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if user.role not in IMPORT_ALLOWED_ROLES:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Role not permitted")
+    require_permission(user, "mapping_runs.write")
     run = (
         await db.execute(
             select(ImportMappingRun).where(
@@ -375,6 +376,7 @@ async def validate_saved_profile_against_file(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    require_permission(user, "mapping_runs.read")
     await require_supplier_access(supplier_id, user, db)
     profile = (
         await db.execute(
@@ -407,3 +409,61 @@ async def validate_saved_profile_against_file(
         spooled.close()
     drift = detect_schema_drift(profile.source_schema, inc_profile["columns"])
     return _envelope({"profile_id": profile.id, "schema_drift": drift}, _rid(request))
+
+
+@router.post("/mappings/{mapping_run_id}/preview")
+async def preview_mapping_run(
+    mapping_run_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Dry-run current mapping suggestions on stored sample rows before approval."""
+    require_permission(user, "mapping_runs.read")
+    run = (
+        await db.execute(
+            select(ImportMappingRun).where(
+                ImportMappingRun.id == mapping_run_id,
+                ImportMappingRun.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping run not found")
+    if run.supplier_id and user.role == "supplier_operator":
+        await require_supplier_access(run.supplier_id, user, db)
+
+    from app.services.validation import validate_and_normalise_row
+
+    fields_map = {
+        s["target_field"]: s["source_field"]
+        for s in (run.suggestions or [])
+        if s.get("target_field") and s.get("status") != "rejected"
+    }
+    sample_rows = (run.source_schema or {}).get("sample_rows") or []
+    preview_rows = []
+    counts = {"VALID": 0, "REVIEW": 0, "FAILED": 0}
+    for idx, raw_row in enumerate(sample_rows, start=1):
+        row_status, sku, normalized, err_code, err_detail = validate_and_normalise_row(
+            raw_row, fields_map
+        )
+        counts[row_status] = counts.get(row_status, 0) + 1
+        preview_rows.append(
+            {
+                "row": idx,
+                "status": row_status,
+                "supplier_sku": sku,
+                "normalized_data": normalized,
+                "error_code": err_code,
+                "error_detail": err_detail,
+            }
+        )
+    return _envelope(
+        {
+            "mapping_run_id": run.id,
+            "fields": fields_map,
+            "counts": counts,
+            "preview_rows": preview_rows,
+        },
+        _rid(request),
+    )

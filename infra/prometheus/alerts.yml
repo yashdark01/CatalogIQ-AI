@@ -1,0 +1,42 @@
+groups:
+  - name: catalogiq_queues_and_jobs
+    rules:
+      - alert: CatalogIQDLQGrowing
+        expr: increase(catalogiq_queue_dlq_depth[5m]) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dead-letter queue growing on {{ $labels.stream }}"
+
+      - alert: CatalogIQOutboxBacklog
+        expr: catalogiq_outbox_pending_count > 25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL outbox backlog exceeds 25 pending events"
+
+      - alert: CatalogIQPendingStreamLagHigh
+        expr: catalogiq_queue_oldest_pending_seconds > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Oldest pending message on {{ $labels.stream }} > 5 minutes"
+
+      - alert: CatalogIQLLMErrorRateHigh
+        expr: rate(catalogiq_llm_requests_total{status="error"}[5m]) > 0.1
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM enrichment errors spiking for {{ $labels.provider }}/{{ $labels.model }}"
+
+      - alert: CatalogIQVectorFallbackSpike
+        expr: rate(catalogiq_match_vector_fallback_total[5m]) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Hybrid matching degraded from pgvector ({{ $labels.reason }})"

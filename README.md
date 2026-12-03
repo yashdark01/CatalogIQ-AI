@@ -153,11 +153,11 @@ npm run dev
 
 ## Running Tests
 
-Ensure `postgres`, `redis`, and `minio` are running (`make up-d`) and `.env` points `DATABASE_URL`, `REDIS_URL`, and `S3_ENDPOINT` at `localhost` when running on the host, then run the 101-test `pytest` suite:
+Ensure `postgres`, `redis`, and `minio` are running (`make up-d`) and `.env` points `DATABASE_URL`, `REDIS_URL`, and `S3_ENDPOINT` at `localhost` when running on the host, then run the `pytest` suite (132 collected cases including offline AI evaluations):
 
 ```bash
 make test
-# or: cd api && uv run pytest -v --ignore=tests/test_ai_eval.py
+# or: cd api && uv run pytest -v
 ```
 
 ---
@@ -172,7 +172,7 @@ make test
 | `make restart` | `docker compose up -d` |
 | `make ps` | `docker compose ps` |
 | `make seed` | Seed demo tenant, admin user, and supplier |
-| `make test` | Run `cd api && uv run pytest -v` (101 core tests + `test_ai_eval.py`) |
+| `make test` | Run `cd api && uv run pytest -v` (132 collected tests including `test_ai_eval.py`) |
 | `make logs` | Tail all container logs |
 | `make logs-worker` | Tail worker logs |
 | `make shell-api` / `shell-worker` / `shell-web` | Open an interactive shell in the container |

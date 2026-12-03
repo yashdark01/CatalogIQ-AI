@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   api-test:
-    name: API Tests & Bug Detection
+    name: API Lint, Migrations, Tests & Offline AI Eval
     runs-on: ubuntu-latest
 
     services:
@@ -48,6 +48,7 @@ jobs:
       S3_SECRET_KEY: minioadmin
       S3_BUCKET: catalogue
       JWT_SECRET: ci_test_secret_key_at_least_32_bytes_long
+      INTERNAL_METRICS_TOKEN: ci_internal_metrics_token_32bytes
 
     steps:
       - name: Checkout repository
@@ -79,6 +80,21 @@ jobs:
         working-directory: api
         run: uv sync --frozen
 
+      - name: Syntax, Ruff lint, mypy typecheck & OpenAPI snapshot check
+        working-directory: api
+        run: |
+          uv run python -m compileall -q app tests
+          uvx ruff check app tests
+          uvx mypy app
+          uv run python -m app.scripts.export_openapi
+          git diff --exit-code ../docs/openapi.json
+
+      - name: Verify Alembic migrations from empty database
+        working-directory: api
+        run: |
+          uv run alembic upgrade head
+          uv run alembic check
+
       - name: Create catalogue_test database
         working-directory: api
         run: |
@@ -93,20 +109,23 @@ jobs:
           asyncio.run(main())
           "
 
-      - name: Syntax & bytecode check
+      - name: Run full pytest suite (including offline AI eval)
         working-directory: api
-        run: uv run python -m compileall -q app tests
-
-      - name: Run pytest suite (unit, integration, CRUD matrix, security)
-        working-directory: api
-        run: uv run pytest -v --tb=short --ignore=tests/test_ai_eval.py
+        run: uv run pytest -v --tb=short --junitxml=pytest-report.xml
 
       - name: Run chunked import benchmark
         working-directory: api
         run: uv run python -m app.scripts.benchmark_import
 
+      - name: Upload API test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-pytest-report
+          path: api/pytest-report.xml
+
   web-check:
-    name: Web Typecheck, Lint & Build
+    name: Web Typecheck, Lint, Unit Tests & Build
     runs-on: ubuntu-latest
 
     steps:
@@ -120,7 +139,12 @@ jobs:
 
       - name: Install web dependencies
         working-directory: web
-        run: npm install
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: TypeScript typecheck
         working-directory: web
@@ -130,12 +154,37 @@ jobs:
         working-directory: web
         run: npm run lint
 
+      - name: Run frontend unit tests (Vitest)
+        working-directory: web
+        run: npx vitest run
+
       - name: Production Next.js build
         working-directory: web
         run: npm run build
 
+  security-scan:
+    name: Dependency & Secret Scans
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Python dependency vulnerability audit
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: cd api && uv export --no-hashes --format requirements-txt > /tmp/req.txt && uvx pip-audit -r /tmp/req.txt
+
   docker-build:
-    name: Docker Compose Build Check
+    name: Docker Compose Build & Prod Config Check
     runs-on: ubuntu-latest
     needs: [api-test, web-check]
 
@@ -145,6 +194,11 @@ jobs:
 
       - name: Copy .env.example to .env
         run: cp .env.example .env
+
+      - name: Validate dev and prod Compose manifests
+        run: |
+          docker compose config -q
+          docker compose -f docker-compose.prod.yml config -q
 
       - name: Build all Docker images
         run: docker compose build
