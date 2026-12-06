@@ -19,7 +19,7 @@ async def test_worker_processes_mixed_csv_and_retries_idempotently(
     client: AsyncClient, db: AsyncSession
 ):
     tenant = await _make_tenant(db, "Worker Tenant")
-    user = await _make_user(db, tenant.id, email="worker@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="worker@test.com", role="catalogue_manager")
     supplier = await _make_supplier(db, tenant.id, "Worker Supplier")
     await db.commit()
 
@@ -106,7 +106,7 @@ async def test_retry_endpoint_rejects_completed_and_accepts_failed(
     client: AsyncClient, db: AsyncSession
 ):
     tenant = await _make_tenant(db, "Retry Tenant")
-    user = await _make_user(db, tenant.id, email="retry@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="retry@test.com", role="catalogue_manager")
     supplier = await _make_supplier(db, tenant.id, "Retry Supplier")
     await db.commit()
 
@@ -134,7 +134,7 @@ async def test_retry_endpoint_rejects_completed_and_accepts_failed(
 @pytest.mark.asyncio
 async def test_job_crud_cancel_rename_delete(client: AsyncClient, db: AsyncSession):
     tenant = await _make_tenant(db, "CRUD Tenant")
-    user = await _make_user(db, tenant.id, email="crud@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="crud@test.com", role="catalogue_manager")
     supplier = await _make_supplier(db, tenant.id, "CRUD Supplier")
     await db.commit()
 

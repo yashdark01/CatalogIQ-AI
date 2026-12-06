@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.security import create_access_token
-from app.services.mapping.engine import detect_schema_drift, generate_mapping_suggestions
+from app.services.mapping.engine import generate_mapping_suggestions
 from app.services.mapping.header_normalizer import normalise_headers_with_collisions
 from app.services.mapping.profiler import profile_file_bytes
 from tests.conftest import _make_supplier, _make_tenant, _make_user
@@ -54,8 +54,6 @@ async def test_mapping_engine_handles_aliases_ambiguity_and_type_errors():
 
 
 async def test_llm_timeout_falls_back_cleanly():
-    csv_bytes = b"product_name,weird_custom_col\nBottle,abc\n"
-
     async def _slow(*args, **kwargs):
         import asyncio
         await asyncio.sleep(5)

@@ -10,14 +10,15 @@ from decimal import Decimal
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.ai.embeddings import embed_product_text
+from app.ai.embeddings import EMBEDDING_VERSION, embed_product_text_with_meta, get_active_embedding_model_tag
 from app.ai.graph import PROMPT_VERSION, SCHEMA_VERSION, route_product, run_enrichment
 from app.ai.providers import resolve_provider_and_model
 from app.core.db import AsyncSessionLocal
+from app.core.metrics import LLM_ESTIMATED_COST_USD_TOTAL
 from app.core.queue import publish_import_event
 from app.models import (
     CanonicalProduct,
@@ -28,8 +29,9 @@ from app.models import (
     ReviewTask,
     SupplierOffer,
     SupplierProduct,
+    Tenant,
 )
-from app.services.matching import ALGORITHM_VERSION, match_supplier_product
+from app.services.matching import ALGORITHM_VERSION, match_supplier_product_detailed
 
 logger = logging.getLogger("catalogiq.enrich")
 
@@ -49,6 +51,7 @@ async def enrich_import_job(
     model: str | None = None,
     session_factory: async_sessionmaker | None = None,
     llm: BaseChatModel | None = None,
+    lease_lost: asyncio.Event | None = None,
 ) -> dict[str, int]:
     """Run LangGraph AI enrichment + matching for all VALID/REVIEW rows of an import job."""
     Session = session_factory or AsyncSessionLocal
@@ -57,11 +60,27 @@ async def enrich_import_job(
 
     stats = {"enriched": 0, "matched": 0, "created": 0, "review_tasks": 0}
 
+    cached_results: dict[str, dict[str, Any]] = {}
+    uncached_inputs: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+    job_snapshot: dict[str, Any] = {}
+
+    # Phase A: Short DB transaction to load products & check cache (no DB session held during LLM calls)
     async with Session() as db:
         job_res = await db.execute(select(ImportJob).where(ImportJob.id == import_id))
         job = job_res.scalar_one_or_none()
         if job is None:
             return stats
+
+        job_snapshot = {
+            "tenant_id": job.tenant_id,
+            "supplier_id": job.supplier_id,
+            "status": job.status,
+            "total_rows": job.total_rows,
+            "processed_rows": job.processed_rows,
+            "valid_rows": job.valid_rows,
+            "review_rows": job.review_rows,
+            "failed_rows": job.failed_rows,
+        }
 
         rows_res = await db.execute(
             select(SupplierProduct)
@@ -70,28 +89,10 @@ async def enrich_import_job(
                 SupplierProduct.tenant_id == job.tenant_id,
                 SupplierProduct.status.in_(["VALID", "REVIEW"]),
             )
-            .order_by(SupplierProduct.created_at.asc())
+            .order_by(SupplierProduct.created_at.asc(), SupplierProduct.id.asc())
         )
         products = rows_res.scalars().all()
-
-        await publish_import_event(
-            import_id,
-            {
-                "step": "ENRICHING_PRODUCTS",
-                "status": job.status,
-                "message": f"Starting AI enrichment ({model_id}) on {len(products)} products…",
-                "total_rows": job.total_rows,
-                "processed_rows": job.processed_rows,
-                "valid_rows": job.valid_rows,
-                "review_rows": job.review_rows,
-                "failed_rows": job.failed_rows,
-            },
-        )
-
-        # Pre-check cache and fan out uncached LangGraph LLM calls with bounded concurrency
-        sem = asyncio.Semaphore(5)
-        cached_results: dict[str, dict[str, Any]] = {}
-        uncached_inputs: list[tuple[SupplierProduct, str, dict[str, Any], dict[str, Any]]] = []
+        product_ids = [sp.id for sp in products]
 
         for sp in products:
             norm = sp.normalized_data or {}
@@ -103,6 +104,8 @@ async def enrich_import_job(
                     EnrichmentRun.tenant_id == job.tenant_id,
                     EnrichmentRun.input_hash == in_hash,
                     EnrichmentRun.model_name == model_id,
+                    EnrichmentRun.prompt_version == PROMPT_VERSION,
+                    EnrichmentRun.schema_version == SCHEMA_VERSION,
                     EnrichmentRun.status == "COMPLETED",
                 )
                 .limit(1)
@@ -111,30 +114,97 @@ async def enrich_import_job(
             if cached is not None:
                 cached_results[sp.id] = cached.output
             else:
-                uncached_inputs.append((sp, in_hash, raw, norm))
-
-        async def _run_one(sp_id: str, raw: dict[str, Any], norm: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-            async with sem:
-                res = await run_enrichment(
-                    raw_data=raw,
-                    normalized_data=norm,
-                    provider=prov,
-                    model=mod,
-                    llm=llm,
-                )
-                return sp_id, res
+                uncached_inputs.append((sp.id, in_hash, raw, norm))
 
         if uncached_inputs:
-            fresh_pairs = await asyncio.gather(
-                *[_run_one(sp.id, raw, norm) for sp, _h, raw, norm in uncached_inputs]
-            )
-            fresh_map = dict(fresh_pairs)
-        else:
-            fresh_map = {}
+            tenant = (
+                await db.execute(select(Tenant).where(Tenant.id == job.tenant_id))
+            ).scalar_one_or_none()
+            if tenant and tenant.ai_monthly_budget_usd is not None:
+                month_start = _now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                month_runs = (
+                    await db.execute(
+                        select(EnrichmentRun.output).where(
+                            EnrichmentRun.tenant_id == job.tenant_id,
+                            EnrichmentRun.created_at >= month_start,
+                        )
+                    )
+                ).scalars().all()
+                spent_tokens = sum(
+                    int(((o or {}).get("token_usage") or {}).get("total_tokens") or 0)
+                    for o in month_runs
+                )
+                spent_usd = (spent_tokens / 1_000_000) * 0.59
+                if spent_usd >= float(tenant.ai_monthly_budget_usd):
+                    raise RuntimeError(
+                        f"Tenant monthly AI budget (${float(tenant.ai_monthly_budget_usd):.2f}) exceeded"
+                    )
 
-        uncached_hashes = {sp.id: h for sp, h, _r, _n in uncached_inputs}
+    if not job_snapshot:
+        return stats
+
+    await publish_import_event(
+        import_id,
+        {
+            "step": "ENRICHING_PRODUCTS",
+            "status": job_snapshot["status"],
+            "message": f"Starting AI enrichment ({model_id}) on {len(product_ids)} products…",
+            "total_rows": job_snapshot["total_rows"],
+            "processed_rows": job_snapshot["processed_rows"],
+            "valid_rows": job_snapshot["valid_rows"],
+            "review_rows": job_snapshot["review_rows"],
+            "failed_rows": job_snapshot["failed_rows"],
+        },
+    )
+
+    # Phase B: Execute LLM calls outside any open DB transaction
+    sem = asyncio.Semaphore(5)
+
+    async def _run_one(sp_id: str, raw: dict[str, Any], norm: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        if lease_lost is not None and lease_lost.is_set():
+            raise RuntimeError("Worker lease lost during AI enrichment")
+        async with sem:
+            if lease_lost is not None and lease_lost.is_set():
+                raise RuntimeError("Worker lease lost during AI enrichment")
+            res = await run_enrichment(
+                raw_data=raw,
+                normalized_data=norm,
+                provider=prov,
+                model=mod,
+                llm=llm,
+            )
+            return sp_id, res
+
+    if uncached_inputs:
+        fresh_pairs = await asyncio.gather(
+            *[_run_one(sp_id, raw, norm) for sp_id, _h, raw, norm in uncached_inputs]
+        )
+        fresh_map = dict(fresh_pairs)
+    else:
+        fresh_map = {}
+
+    uncached_hashes = {sp_id: h for sp_id, h, _r, _n in uncached_inputs}
+
+    # Phase C: Reopen DB session to persist EnrichmentRun, ProductMatch, CanonicalProduct, SupplierOffer, ReviewTask
+    async with Session() as db:
+        job_res = await db.execute(select(ImportJob).where(ImportJob.id == import_id))
+        job = job_res.scalar_one_or_none()
+        if job is None:
+            return stats
+        rows_res = await db.execute(
+            select(SupplierProduct)
+            .where(
+                SupplierProduct.import_job_id == import_id,
+                SupplierProduct.tenant_id == job.tenant_id,
+                SupplierProduct.status.in_(["VALID", "REVIEW"]),
+            )
+            .order_by(SupplierProduct.created_at.asc(), SupplierProduct.id.asc())
+        )
+        products = rows_res.scalars().all()
 
         for idx, sp in enumerate(products, start=1):
+            if lease_lost is not None and lease_lost.is_set():
+                raise RuntimeError("Worker lease lost while persisting enrichment")
             norm = sp.normalized_data or {}
             raw = sp.raw_data or {}
             offer_supplier_id = sp.supplier_id or job.supplier_id
@@ -143,9 +213,14 @@ async def enrich_import_job(
 
             if sp.id in cached_results:
                 enrich_result = cached_results[sp.id]
-            else:
+            elif sp.id in fresh_map:
                 enrich_result = fresh_map[sp.id]
                 run_status = "FAILED" if enrich_result.get("llm_error") else "COMPLETED"
+                tok = (enrich_result.get("token_usage") or {}).get("total_tokens", 0)
+                if tok:
+                    LLM_ESTIMATED_COST_USD_TOTAL.labels(job.tenant_id, prov, mod).inc(
+                        round((int(tok) / 1_000_000) * 0.59, 6)
+                    )
                 db.add(
                     EnrichmentRun(
                         tenant_id=job.tenant_id,
@@ -153,11 +228,15 @@ async def enrich_import_job(
                         model_name=model_id,
                         prompt_version=PROMPT_VERSION,
                         schema_version=SCHEMA_VERSION,
+                        embedding_model=get_active_embedding_model_tag(),
+                        matching_algorithm_version=ALGORITHM_VERSION,
                         input_hash=uncached_hashes[sp.id],
                         output=enrich_result,
                         status=run_status,
                     )
                 )
+            else:
+                continue
 
             stats["enriched"] += 1
             validated_out = enrich_result.get("validated_output") or {}
@@ -175,7 +254,7 @@ async def enrich_import_job(
                     merged_attrs[k] = v["value"]
 
             # Stage: Product Matching & Deduplication
-            cand_id, score, match_decision, evidence = await match_supplier_product(
+            cand_id, score, match_decision, evidence, feature_scores = await match_supplier_product_detailed(
                 db=db,
                 tenant_id=job.tenant_id,
                 title=norm.get("title") or sp.supplier_sku or "Untitled",
@@ -185,6 +264,15 @@ async def enrich_import_job(
                 attributes=merged_attrs,
             )
 
+            await db.execute(
+                update(ProductMatch)
+                .where(
+                    ProductMatch.tenant_id == job.tenant_id,
+                    ProductMatch.supplier_product_id == sp.id,
+                    ProductMatch.is_current.is_(True),
+                )
+                .values(is_current=False)
+            )
             db.add(
                 ProductMatch(
                     tenant_id=job.tenant_id,
@@ -193,6 +281,8 @@ async def enrich_import_job(
                     score=Decimal(str(score)),
                     decision=match_decision,
                     evidence=evidence,
+                    feature_scores=feature_scores,
+                    is_current=True,
                     algorithm_version=ALGORITHM_VERSION,
                 )
             )
@@ -223,7 +313,7 @@ async def enrich_import_job(
                     canonical_id = existing_offer.canonical_product_id
                 else:
                     canon_title = norm.get("title") or sp.supplier_sku or "Untitled"
-                    canon_vec = await embed_product_text(
+                    canon_vec, canon_embed_model = await embed_product_text_with_meta(
                         canon_title,
                         brand=brand,
                         model=model_num,
@@ -238,6 +328,8 @@ async def enrich_import_job(
                         category_path=category_path,
                         attributes=merged_attrs,
                         embedding=canon_vec,
+                        embedding_model=canon_embed_model,
+                        embedding_version=EMBEDDING_VERSION,
                         quality_score=quality_score,
                         status=policy_status,
                     )

@@ -11,15 +11,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.ai.graph import EnrichmentOutput, EvidenceField, build_enrichment_graph, run_enrichment
+from app.ai.graph import EnrichmentOutput, EvidenceField, run_enrichment
 from app.models import CanonicalProduct, ImportJob, ReviewTask, Supplier, SupplierProduct, Tenant, User
 from app.services.enrichment_service import enrich_import_job
-from app.services.mapping.alias_matcher import match_header_by_alias
-from app.services.mapping.canonical_schema import AMBIGUOUS_SOURCE_FIELDS
 from app.services.mapping.engine import generate_mapping_suggestions
-from app.services.mapping.header_normalizer import normalise_header, normalise_headers_with_collisions
+from app.services.mapping.header_normalizer import normalise_headers_with_collisions
 from app.services.mapping.profiler import profile_file_bytes
 
 
@@ -28,14 +26,18 @@ def load_eval_dataset(path: Path | None = None) -> list[dict[str, Any]]:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def _make_mock_llm(mock_dict: dict[str, Any]) -> BaseChatModel:
-    raw_cat = mock_dict.get("category_path")
+def _wrap_category(raw_cat: Any) -> EvidenceField | None:
+    if isinstance(raw_cat, EvidenceField):
+        return raw_cat
     if isinstance(raw_cat, dict):
-        cat_field = EvidenceField(**raw_cat)
-    elif isinstance(raw_cat, str) and raw_cat.strip():
-        cat_field = EvidenceField(value=raw_cat, source="title", confidence=0.9)
-    else:
-        cat_field = None
+        return EvidenceField(**raw_cat)
+    if isinstance(raw_cat, str) and raw_cat.strip():
+        return EvidenceField(value=raw_cat, source="title", confidence=0.9)
+    return None
+
+
+def _make_mock_llm(mock_dict: dict[str, Any]) -> BaseChatModel:
+    cat_field = _wrap_category(mock_dict.get("category_path"))
     out = EnrichmentOutput(
         brand=EvidenceField(**mock_dict["brand"]) if mock_dict.get("brand") else None,
         model_number=EvidenceField(**mock_dict["model_number"]) if mock_dict.get("model_number") else None,
@@ -62,7 +64,7 @@ def compute_extraction_metrics(
     total_latency_ms = 0.0
     total_tokens = 0
 
-    for pred, item in zip(predictions, dataset):
+    for pred, item in zip(predictions, dataset, strict=False):
         exp = item["expected"]
         val_out = pred.get("validated_output") or {}
 
@@ -230,17 +232,31 @@ async def evaluate_application_level(
     """Level 3: Evaluate end-to-end enrich_import_job -> matching/dedup -> HITL ReviewTask."""
     ds = dataset or load_eval_dataset()
 
-    # Build a mock LLM that returns each item's mock_llm in sequence
+    # Build a mock LLM that matches each item by title in prompt (with sequential fallback)
+    from datetime import datetime, timedelta, timezone
+
+    by_title = {
+        str((item.get("normalized_data") or {}).get("title") or "").strip(): item["mock_llm"]
+        for item in ds
+        if (item.get("normalized_data") or {}).get("title")
+    }
     idx_counter = {"i": 0}
 
     async def _seq_ainvoke(messages):
-        i = min(idx_counter["i"], len(ds) - 1)
-        idx_counter["i"] += 1
-        m = ds[i]["mock_llm"]
+        prompt_text = " ".join(str(getattr(msg, "content", msg)) for msg in messages)
+        m = None
+        for title_key, mock_dict in by_title.items():
+            if title_key and title_key in prompt_text:
+                m = mock_dict
+                break
+        if m is None:
+            i = min(idx_counter["i"], len(ds) - 1)
+            idx_counter["i"] += 1
+            m = ds[i]["mock_llm"]
         return EnrichmentOutput(
             brand=EvidenceField(**m["brand"]) if m.get("brand") else None,
             model_number=EvidenceField(**m["model_number"]) if m.get("model_number") else None,
-            category_path=m.get("category_path"),
+            category_path=_wrap_category(m.get("category_path")),
             extracted_attributes={
                 k: EvidenceField(**v) for k, v in (m.get("extracted_attributes") or {}).items()
             },
@@ -252,6 +268,7 @@ async def evaluate_application_level(
     seq_llm = MagicMock()
     seq_llm.with_structured_output.return_value = mock_structured
 
+    base_ts = datetime.now(timezone.utc)
     async with session_factory() as db:
         t = Tenant(name=f"Eval Tenant {uuid.uuid4().hex[:6]}")
         db.add(t)
@@ -286,6 +303,7 @@ async def evaluate_application_level(
                 raw_data=item["raw_data"],
                 normalized_data=norm,
                 status="REVIEW" if norm.get("brand") is None else "VALID",
+                created_at=base_ts + timedelta(milliseconds=row_idx),
             )
             db.add(sp)
         await db.commit()

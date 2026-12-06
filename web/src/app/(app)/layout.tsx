@@ -22,35 +22,95 @@ import {
   LogOut,
   Menu,
   Moon,
+  ShieldCheck,
   Sun,
   X,
 } from "lucide-react";
 
-const NAV_GROUPS = [
+const NAV_GROUPS: {
+  title: string;
+  items: {
+    href: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badgeKey?: string;
+    roles: string[];
+  }[];
+}[] = [
   {
     title: "Overview",
-    items: [{ href: "/dashboard", label: "Dashboard", icon: LayoutDashboard }],
+    items: [
+      {
+        href: "/dashboard",
+        label: "Dashboard",
+        icon: LayoutDashboard,
+        roles: ["tenant_admin", "catalogue_manager", "supplier_operator", "reviewer", "analyst", "integration_service"],
+      },
+    ],
   },
   {
     title: "Ingestion",
     items: [
-      { href: "/catalog", label: "Catalog", icon: FolderKanban },
-      { href: "/suppliers", label: "Suppliers", icon: Building2 },
-      { href: "/imports", label: "Imports", icon: FileSpreadsheet },
-      { href: "/imports/new", label: "New Import", icon: Upload },
+      {
+        href: "/catalog",
+        label: "Catalog",
+        icon: FolderKanban,
+        roles: ["tenant_admin", "catalogue_manager", "supplier_operator", "reviewer", "analyst", "integration_service"],
+      },
+      {
+        href: "/suppliers",
+        label: "Suppliers",
+        icon: Building2,
+        roles: ["tenant_admin", "catalogue_manager", "supplier_operator", "analyst", "integration_service"],
+      },
+      {
+        href: "/imports",
+        label: "Imports",
+        icon: FileSpreadsheet,
+        roles: ["tenant_admin", "catalogue_manager", "supplier_operator", "reviewer", "analyst", "integration_service"],
+      },
+      {
+        href: "/imports/new",
+        label: "New Import",
+        icon: Upload,
+        roles: ["tenant_admin", "catalogue_manager", "supplier_operator", "integration_service"],
+      },
     ],
   },
   {
     title: "Catalogue & Channels",
     items: [
-      { href: "/products", label: "Products", icon: Boxes },
-      { href: "/reviews", label: "Reviews", icon: ClipboardCheck, badgeKey: "reviews" },
-      { href: "/listings", label: "Listings", icon: Store },
+      {
+        href: "/products",
+        label: "Products",
+        icon: Boxes,
+        roles: ["tenant_admin", "catalogue_manager", "reviewer", "analyst", "integration_service"],
+      },
+      {
+        href: "/reviews",
+        label: "Reviews",
+        icon: ClipboardCheck,
+        badgeKey: "reviews",
+        roles: ["tenant_admin", "catalogue_manager", "reviewer", "analyst"],
+      },
+      {
+        href: "/listings",
+        label: "Listings",
+        icon: Store,
+        roles: ["tenant_admin", "catalogue_manager", "reviewer", "analyst", "integration_service"],
+      },
+      {
+        href: "/admin",
+        label: "Admin & DLQ",
+        icon: ShieldCheck,
+        roles: ["tenant_admin"],
+      },
     ],
   },
 ];
 
 function pageTitleFromPath(pathname: string): string {
+  if (pathname.startsWith("/admin")) return "Tenant Administration & DLQ";
   if (pathname.startsWith("/dashboard")) return "Operations Dashboard";
   if (pathname.startsWith("/catalog")) return "Multi-Supplier Catalog";
   if (pathname.startsWith("/suppliers")) return "Suppliers";
@@ -110,36 +170,40 @@ const SidebarContent = memo(function SidebarContent({
       </div>
 
       <nav className="flex-1 overflow-y-auto py-4 px-2.5 flex flex-col gap-5">
-        {NAV_GROUPS.map((group) => (
-          <div key={group.title} className="flex flex-col gap-1">
-            <p className="px-2.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80 mb-0.5">
-              {group.title}
-            </p>
-            {group.items.map(({ href, label, icon: Icon, badgeKey }) => {
-              const active =
-                href === "/imports"
-                  ? pathname === "/imports" ||
-                    (pathname.startsWith("/imports/") && pathname !== "/imports/new")
-                  : pathname.startsWith(href);
-              return (
-                <Link
-                  key={href}
-                  href={href}
-                  onClick={onNavigate}
-                  className={`flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${
-                    active
-                      ? "bg-primary/10 text-primary font-medium"
-                      : "text-muted-foreground hover:bg-accent hover:text-foreground"
-                  }`}
-                >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span className="flex-1 truncate">{label}</span>
-                  {badgeKey === "reviews" && <PendingReviewsBadge />}
-                </Link>
-              );
-            })}
-          </div>
-        ))}
+        {NAV_GROUPS.map((group) => {
+          const visibleItems = group.items.filter((item) => item.roles.includes(role));
+          if (visibleItems.length === 0) return null;
+          return (
+            <div key={group.title} className="flex flex-col gap-1">
+              <p className="px-2.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80 mb-0.5">
+                {group.title}
+              </p>
+              {visibleItems.map(({ href, label, icon: Icon, badgeKey }) => {
+                const active =
+                  href === "/imports"
+                    ? pathname === "/imports" ||
+                      (pathname.startsWith("/imports/") && pathname !== "/imports/new")
+                    : pathname.startsWith(href);
+                return (
+                  <Link
+                    key={href}
+                    href={href}
+                    onClick={onNavigate}
+                    className={`flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${
+                      active
+                        ? "bg-primary/10 text-primary font-medium"
+                        : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="flex-1 truncate">{label}</span>
+                    {badgeKey === "reviews" && <PendingReviewsBadge />}
+                  </Link>
+                );
+              })}
+            </div>
+          );
+        })}
       </nav>
 
       <div className="p-3 border-t bg-muted/20">

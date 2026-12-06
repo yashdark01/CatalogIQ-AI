@@ -15,7 +15,6 @@ from app.models import (
     ImportJob,
     ProductMatch,
     ReviewTask,
-    SupplierMembership,
     SupplierOffer,
     SupplierProduct,
 )
@@ -261,7 +260,7 @@ async def test_imports_crud_validation_and_state_failures(client: AsyncClient, d
         cookies=_cookie_for(viewer),
     )
     assert r_viewer.status_code == 403
-    assert r_viewer.json()["detail"] == "Role not permitted"
+    assert r_viewer.json()["detail"] == "Not permitted"
 
     r_op = await client.post(
         "/api/v1/catalog/imports",

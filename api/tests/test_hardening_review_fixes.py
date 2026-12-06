@@ -8,7 +8,6 @@ import uuid
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.graph import EnrichmentOutput, EvidenceField, run_enrichment
 from app.core.config import Settings, settings, validate_production_settings
@@ -308,6 +307,6 @@ async def test_export_import_rows_csv_returns_all_failed_rows(client: AsyncClien
     )
     assert res.status_code == 200
     assert res.headers["content-type"].startswith("text/csv")
-    lines = [l for l in res.text.strip().splitlines() if l]
+    lines = [line for line in res.text.strip().splitlines() if line]
     assert len(lines) == 61  # header + all 60 failed rows (not capped at 50)
 

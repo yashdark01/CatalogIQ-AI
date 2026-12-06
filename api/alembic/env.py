@@ -15,6 +15,18 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+_MIGRATION_ONLY_INDEXES = {
+    "ix_canonical_products_title_trgm",
+    "ix_canonical_products_embedding_hnsw",
+}
+
+
+def include_object(object_, name, type_, reflected, compare_to):
+    if type_ == "index" and name in _MIGRATION_ONLY_INDEXES:
+        return False
+    return True
+
+
 def run_migrations_offline() -> None:
     url = settings.DATABASE_URL
     context.configure(
@@ -23,16 +35,24 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        include_object=include_object,
     )
     with context.begin_transaction():
         context.run_migrations()
 
 
 def do_run_migrations(connection):
+    try:
+        from pgvector.sqlalchemy import Vector
+
+        connection.dialect.ischema_names["vector"] = Vector
+    except ImportError:
+        pass
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
         compare_type=True,
+        include_object=include_object,
     )
     with context.begin_transaction():
         context.run_migrations()

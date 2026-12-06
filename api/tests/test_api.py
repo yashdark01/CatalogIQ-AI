@@ -9,7 +9,6 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.conftest import _make_tenant, _make_user, _make_supplier, _login
-from app.models import SupplierMembership
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -17,7 +16,7 @@ from app.models import SupplierMembership
 @pytest.mark.asyncio
 async def test_login_success(client: AsyncClient, db: AsyncSession):
     tenant = await _make_tenant(db, "Auth Tenant")
-    user = await _make_user(db, tenant.id, email="login@test.com")
+    await _make_user(db, tenant.id, email="login@test.com")
     await db.commit()
 
     cookies = await _login(client, "login@test.com")
@@ -27,7 +26,7 @@ async def test_login_success(client: AsyncClient, db: AsyncSession):
 @pytest.mark.asyncio
 async def test_login_bad_password(client: AsyncClient, db: AsyncSession):
     tenant = await _make_tenant(db, "Auth Tenant 2")
-    user = await _make_user(db, tenant.id, email="badpw@test.com")
+    await _make_user(db, tenant.id, email="badpw@test.com")
     await db.commit()
 
     r = await client.post("/api/v1/auth/login", json={"email": "badpw@test.com", "password": "wrong"})
@@ -37,7 +36,7 @@ async def test_login_bad_password(client: AsyncClient, db: AsyncSession):
 @pytest.mark.asyncio
 async def test_me(client: AsyncClient, db: AsyncSession):
     tenant = await _make_tenant(db, "Me Tenant")
-    user = await _make_user(db, tenant.id, email="me@test.com")
+    await _make_user(db, tenant.id, email="me@test.com")
     await db.commit()
 
     cookies = await _login(client, "me@test.com")
@@ -52,7 +51,7 @@ async def test_me(client: AsyncClient, db: AsyncSession):
 async def test_cross_tenant_supplier_hidden(client: AsyncClient, db: AsyncSession):
     t1 = await _make_tenant(db, "Tenant One")
     t2 = await _make_tenant(db, "Tenant Two")
-    u1 = await _make_user(db, t1.id, email="u1@t1.com")
+    await _make_user(db, t1.id, email="u1@t1.com")
     s2 = await _make_supplier(db, t2.id, "T2 Supplier")
     await db.commit()
 
@@ -67,7 +66,7 @@ async def test_cross_tenant_supplier_hidden(client: AsyncClient, db: AsyncSessio
 @pytest.mark.asyncio
 async def test_operator_blocked_from_unassigned_supplier(client: AsyncClient, db: AsyncSession):
     tenant = await _make_tenant(db, "Op Tenant")
-    op = await _make_user(db, tenant.id, email="op@test.com", role="supplier_operator")
+    await _make_user(db, tenant.id, email="op@test.com", role="supplier_operator")
     supplier = await _make_supplier(db, tenant.id, "Unassigned")
     await db.commit()
 
@@ -88,7 +87,7 @@ async def test_operator_blocked_from_unassigned_supplier(client: AsyncClient, db
 @pytest.mark.asyncio
 async def test_bad_extension_rejected(client: AsyncClient, db: AsyncSession):
     tenant = await _make_tenant(db, "Ext Tenant")
-    user = await _make_user(db, tenant.id, email="ext@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="ext@test.com", role="catalogue_manager")
     supplier = await _make_supplier(db, tenant.id, "Ext Supplier")
     await db.commit()
 
@@ -108,7 +107,7 @@ async def test_bad_extension_rejected(client: AsyncClient, db: AsyncSession):
 @pytest.mark.asyncio
 async def test_idempotency_replay(client: AsyncClient, db: AsyncSession):
     tenant = await _make_tenant(db, "Idem Tenant")
-    user = await _make_user(db, tenant.id, email="idem@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="idem@test.com", role="catalogue_manager")
     supplier = await _make_supplier(db, tenant.id, "Idem Supplier")
     await db.commit()
 
@@ -140,7 +139,7 @@ async def test_idempotency_replay(client: AsyncClient, db: AsyncSession):
 @pytest.mark.asyncio
 async def test_idempotency_conflict(client: AsyncClient, db: AsyncSession):
     tenant = await _make_tenant(db, "Conflict Tenant")
-    user = await _make_user(db, tenant.id, email="conflict@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="conflict@test.com", role="catalogue_manager")
     supplier = await _make_supplier(db, tenant.id, "Conflict Supplier")
     await db.commit()
 
@@ -172,7 +171,7 @@ async def test_object_exists_in_minio(client: AsyncClient, db: AsyncSession):
     from app.core.storage import head_object
 
     tenant = await _make_tenant(db, "Minio Tenant")
-    user = await _make_user(db, tenant.id, email="minio@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="minio@test.com", role="catalogue_manager")
     supplier = await _make_supplier(db, tenant.id, "Minio Supplier")
     await db.commit()
 
@@ -187,10 +186,8 @@ async def test_object_exists_in_minio(client: AsyncClient, db: AsyncSession):
         files={"file": ("data.csv", io.BytesIO(b"id,name\n1,Product A"), "text/csv")},
     )
     assert r.status_code == 202
-    source_key = r.json()["data"]["id"]
 
-    # Reconstruct the key from the response
-    job_data = r.json()["data"]
+    # Reconstruct the key
     key = f"tenants/{tenant.id}/suppliers/{supplier.id}/imports/{idem}/source"
     meta = await head_object(key)
     assert meta["ResponseMetadata"]["HTTPStatusCode"] == 200

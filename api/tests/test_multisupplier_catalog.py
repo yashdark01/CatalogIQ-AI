@@ -18,7 +18,7 @@ async def test_multisupplier_inspect_approve_skip_and_catalog_items(
     client: AsyncClient, db: AsyncSession
 ):
     tenant = await _make_tenant(db, "Catalog Tenant")
-    user = await _make_user(db, tenant.id, email="cat@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="cat@test.com", role="catalogue_manager")
     existing = Supplier(
         tenant_id=tenant.id, external_code="SUP-001", name="Northstar Home Goods"
     )

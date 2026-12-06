@@ -1,7 +1,6 @@
 """Orchestrates Profiling -> Alias -> Semantic -> LLM fallback -> Validation -> Schema Drift."""
 from __future__ import annotations
 
-import hashlib
 from typing import Any, BinaryIO
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -84,13 +83,13 @@ async def generate_mapping_suggestions(
             )
             continue
 
-        target, method, conf, reason = match_header_by_alias(src)
-        if target and target not in used_targets:
-            used_targets.add(target)
+        alias_target, method, conf, reason = match_header_by_alias(src)
+        if alias_target and alias_target not in used_targets:
+            used_targets.add(alias_target)
             suggestions.append(
                 {
                     "source_field": src,
-                    "target_field": target,
+                    "target_field": alias_target,
                     "method": method,
                     "confidence": conf,
                     "status": "suggested" if conf >= 0.95 else "review_required",

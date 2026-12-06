@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 from httpx import AsyncClient
 
-from app.core.config import Settings, validate_production_settings
+from app.core.config import Settings, settings, validate_production_settings
 from app.services.channels import get_adapter
 
 
@@ -25,8 +25,18 @@ def test_production_settings_rejects_weak_jwt_and_insecure_cookie():
     validate_production_settings(valid_prod)
 
 
-async def test_metrics_and_request_id_observability(client: AsyncClient):
-    resp = await client.get("/metrics", headers={"X-Request-Id": "obs-req-123"})
+async def test_metrics_and_request_id_observability(client: AsyncClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "INTERNAL_METRICS_TOKEN", "internal-scraper-token-12345")
+    unauth = await client.get("/metrics")
+    assert unauth.status_code == 401
+
+    resp = await client.get(
+        "/metrics",
+        headers={
+            "X-Request-Id": "obs-req-123",
+            "Authorization": "Bearer internal-scraper-token-12345",
+        },
+    )
     assert resp.status_code == 200
     assert resp.headers.get("X-Request-Id") == "obs-req-123"
     data = resp.json()["data"]

@@ -102,8 +102,15 @@ async def test_hybrid_embeddings_and_scorer():
 async def test_prometheus_metrics_endpoint_and_prod_error_redaction(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    """Phase 4: /metrics/prometheus returns Prometheus text and production 500s redact details."""
-    res = await client.get("/metrics/prometheus")
+    """Phase 4: /metrics/prometheus requires auth, returns Prometheus text, and production 500s redact details."""
+    unauth = await client.get("/metrics/prometheus")
+    assert unauth.status_code == 401
+
+    monkeypatch.setattr(settings, "INTERNAL_METRICS_TOKEN", "internal-prom-token-12345")
+    res = await client.get(
+        "/metrics/prometheus",
+        headers={"Authorization": "Bearer internal-prom-token-12345"},
+    )
     assert res.status_code == 200
     assert "text/plain" in res.headers["content-type"]
 
