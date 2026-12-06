@@ -397,10 +397,11 @@ async def match_supplier_product_detailed(
             "degraded_mode": degraded_mode,
             "embedding_model": query_embed_model,
         }
+        cand_variant_conflict = _has_variant_conflict(attributes, cand.attributes or {})
         s = score_candidate(cand_feats, degraded_lexical_only=degraded_mode)
         if brand_match and model_match and title_sim >= 0.7:
             s = max(s, 0.95)
-        elif brand_match and vector_sim >= 0.90:
+        elif brand_match and vector_sim >= 0.90 and not cand_variant_conflict:
             s = max(s, 0.85)
 
         if s > best_score:
@@ -408,7 +409,7 @@ async def match_supplier_product_detailed(
             best_cand = cand
             best_evidence = ev
             best_features = cand_feats
-            variant_conflict = _has_variant_conflict(attributes, cand.attributes or {})
+            variant_conflict = cand_variant_conflict
 
     if best_cand is None or best_score < 0.60:
         MATCH_DECISIONS_TOTAL.labels("NEW_PRODUCT").inc()

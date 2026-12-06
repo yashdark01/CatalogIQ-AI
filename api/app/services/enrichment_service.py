@@ -89,7 +89,7 @@ async def enrich_import_job(
                 SupplierProduct.tenant_id == job.tenant_id,
                 SupplierProduct.status.in_(["VALID", "REVIEW"]),
             )
-            .order_by(SupplierProduct.created_at.asc())
+            .order_by(SupplierProduct.created_at.asc(), SupplierProduct.id.asc())
         )
         products = rows_res.scalars().all()
         product_ids = [sp.id for sp in products]
@@ -198,7 +198,7 @@ async def enrich_import_job(
                 SupplierProduct.tenant_id == job.tenant_id,
                 SupplierProduct.status.in_(["VALID", "REVIEW"]),
             )
-            .order_by(SupplierProduct.created_at.asc())
+            .order_by(SupplierProduct.created_at.asc(), SupplierProduct.id.asc())
         )
         products = rows_res.scalars().all()
 
