@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import io
 import json
@@ -11,7 +12,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import String, delete, func, select, update
+from sqlalchemy import String, and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,8 +67,11 @@ def _rid(request: Request) -> str:
     return request.headers.get("X-Request-Id", "")
 
 
-def _envelope(data, request_id: str = ""):
-    return {"data": data, "request_id": request_id}
+def _envelope(data, request_id: str = "", meta: dict | None = None):
+    res: dict = {"data": data, "request_id": request_id}
+    if meta is not None:
+        res["meta"] = meta
+    return res
 
 
 def _csv_safe_cell(value: object) -> str:
@@ -81,16 +85,48 @@ def _csv_safe_cell(value: object) -> str:
     return s
 
 
-def _parse_cursor(cursor: str | None) -> datetime | None:
+def _parse_cursor(cursor: str | None) -> tuple[datetime, str | None] | None:
     if not cursor:
         return None
+    raw = cursor
+    if "|" not in raw and not (len(raw) >= 10 and raw[4] == "-" and raw[7] == "-"):
+        try:
+            padded = raw + "=" * (-len(raw) % 4)
+            raw = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Invalid cursor timestamp",
+            ) from exc
     try:
-        return datetime.fromisoformat(cursor)
+        if "|" in raw:
+            ts_str, item_id = raw.split("|", 1)
+            return datetime.fromisoformat(ts_str), item_id or None
+        return datetime.fromisoformat(raw), None
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Invalid cursor timestamp",
         ) from exc
+
+
+def _format_cursor(created_at: datetime, item_id: str) -> str:
+    token = f"{created_at.isoformat()}|{item_id}".encode("utf-8")
+    return base64.urlsafe_b64encode(token).decode("ascii").rstrip("=")
+
+
+def _apply_keyset_desc(stmt, model_cls, cursor_parsed: tuple[datetime, str | None] | None):
+    if cursor_parsed is None:
+        return stmt
+    cur_dt, cur_id = cursor_parsed
+    if cur_id:
+        return stmt.where(
+            or_(
+                model_cls.created_at < cur_dt,
+                and_(model_cls.created_at == cur_dt, model_cls.id < cur_id),
+            )
+        )
+    return stmt.where(model_cls.created_at < cur_dt)
 
 
 # ── Supplier schemas ──────────────────────────────────────────────────────────
@@ -445,7 +481,7 @@ async def create_import(
     try:
         db.add(job)
         await db.flush()
-        outbox_enqueue_import(db, job.id, tenant_id)
+        outbox_enqueue_import(db, job.id, tenant_id, correlation_id=_rid(request))
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -552,7 +588,7 @@ async def retry_import(
     await redis.delete(f"cancel:import:{import_id}")
     job.status = "QUEUED"
     job.error_summary = None
-    outbox_enqueue_import(db, job.id, user.tenant_id)
+    outbox_enqueue_import(db, job.id, user.tenant_id, correlation_id=_rid(request))
     await db.commit()
     await db.refresh(job)
     await flush_outbox_best_effort()
@@ -961,7 +997,7 @@ async def trigger_enrichment(
             detail=f"API key for provider '{prov}' is not configured in .env",
         )
 
-    outbox_enqueue_enrichment(db, job.id, user.tenant_id, provider=prov, model=mod)
+    outbox_enqueue_enrichment(db, job.id, user.tenant_id, provider=prov, model=mod, correlation_id=_rid(request))
     await db.commit()
     await flush_outbox_best_effort()
     return _envelope(
@@ -1002,15 +1038,17 @@ async def list_products(
         stmt = stmt.where(CanonicalProduct.category_path == category_path.strip())
     if family_id and family_id.strip():
         stmt = stmt.where(CanonicalProduct.family_id == family_id.strip())
-    cursor_dt = _parse_cursor(cursor)
-    if cursor_dt is not None:
-        stmt = stmt.where(CanonicalProduct.created_at < cursor_dt)
-    stmt = stmt.order_by(CanonicalProduct.created_at.desc()).limit(limit)
-    if cursor_dt is None:
+    cursor_parsed = _parse_cursor(cursor)
+    if cursor_parsed is not None:
+        stmt = _apply_keyset_desc(stmt, CanonicalProduct, cursor_parsed)
+    stmt = stmt.order_by(CanonicalProduct.created_at.desc(), CanonicalProduct.id.desc()).limit(limit + 1)
+    if cursor_parsed is None:
         stmt = stmt.offset(offset)
-    products = (await db.execute(stmt)).scalars().all()
+    rows = (await db.execute(stmt)).scalars().all()
+    has_more = len(rows) > limit
+    products = rows[:limit]
     if not products:
-        return _envelope([], _rid(request))
+        return _envelope([], _rid(request), meta={"next_cursor": None, "has_more": False})
 
     product_ids = [p.id for p in products]
     all_offers = (
@@ -1054,7 +1092,8 @@ async def list_products(
                 "created_at": p.created_at.isoformat(),
             }
         )
-    return _envelope(items, _rid(request))
+    next_cursor = _format_cursor(products[-1].created_at, products[-1].id) if has_more and products else None
+    return _envelope(items, _rid(request), meta={"next_cursor": next_cursor, "has_more": has_more})
 
 
 class OfferUpdateRequest(BaseModel):
@@ -1277,7 +1316,7 @@ async def rerun_import_rows(
         job.status = "COMPLETED" if (job.failed_rows == 0 and job.review_rows == 0) else "PARTIALLY_COMPLETED"
 
     if body.trigger_enrichment:
-        outbox_enqueue_enrichment(db, job.id, user.tenant_id)
+        outbox_enqueue_enrichment(db, job.id, user.tenant_id, correlation_id=_rid(request))
 
     db.add(
         AuditEvent(
@@ -1484,14 +1523,18 @@ async def list_reviews(
         ReviewTask.tenant_id == user.tenant_id,
         ReviewTask.status == review_status.upper(),
     )
-    cursor_dt = _parse_cursor(cursor)
-    if cursor_dt is not None:
-        stmt = stmt.where(ReviewTask.created_at < cursor_dt)
-    tasks = (
-        await db.execute(stmt.order_by(ReviewTask.created_at.desc()).limit(limit))
+    cursor_parsed = _parse_cursor(cursor)
+    if cursor_parsed is not None:
+        stmt = _apply_keyset_desc(stmt, ReviewTask, cursor_parsed)
+    raw_tasks = (
+        await db.execute(
+            stmt.order_by(ReviewTask.created_at.desc(), ReviewTask.id.desc()).limit(limit + 1)
+        )
     ).scalars().all()
+    has_more = len(raw_tasks) > limit
+    tasks = raw_tasks[:limit]
     if not tasks:
-        return _envelope([], _rid(request))
+        return _envelope([], _rid(request), meta={"next_cursor": None, "has_more": False})
 
     sp_ids = list({t.supplier_product_id for t in tasks})
     cp_ids = list({t.canonical_product_id for t in tasks if t.canonical_product_id})
@@ -1595,7 +1638,8 @@ async def list_reviews(
                 "created_at": t.created_at.isoformat(),
             }
         )
-    return _envelope(out, _rid(request))
+    next_cursor = _format_cursor(tasks[-1].created_at, tasks[-1].id) if has_more and tasks else None
+    return _envelope(out, _rid(request), meta={"next_cursor": next_cursor, "has_more": has_more})
 
 
 @router.post("/reviews/{review_id}/assign")
@@ -1798,6 +1842,7 @@ async def decide_review(
 async def list_audit_events(
     request: Request,
     entity_id: Optional[str] = Query(default=None),
+    cursor: Optional[str] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -1806,8 +1851,14 @@ async def list_audit_events(
     stmt = select(AuditEvent).where(AuditEvent.tenant_id == user.tenant_id)
     if entity_id:
         stmt = stmt.where(AuditEvent.entity_id == entity_id)
-    stmt = stmt.order_by(AuditEvent.created_at.desc()).limit(limit)
-    events = (await db.execute(stmt)).scalars().all()
+    cursor_parsed = _parse_cursor(cursor)
+    if cursor_parsed is not None:
+        stmt = _apply_keyset_desc(stmt, AuditEvent, cursor_parsed)
+    stmt = stmt.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc()).limit(limit + 1)
+    raw_events = (await db.execute(stmt)).scalars().all()
+    has_more = len(raw_events) > limit
+    events = raw_events[:limit]
+    next_cursor = _format_cursor(events[-1].created_at, events[-1].id) if has_more and events else None
     return _envelope(
         [
             {
@@ -1824,6 +1875,7 @@ async def list_audit_events(
             for e in events
         ],
         _rid(request),
+        meta={"next_cursor": next_cursor, "has_more": has_more},
     )
 
 
@@ -1926,7 +1978,7 @@ async def publish_product(
         listing.error_message = None
 
     listing.idempotency_key = f"{listing.id}:v{listing.publish_version}"
-    outbox_enqueue_publish(db, listing.id, user.tenant_id)
+    outbox_enqueue_publish(db, listing.id, user.tenant_id, correlation_id=_rid(request))
     await db.commit()
     await db.refresh(listing)
     await flush_outbox_best_effort()
@@ -2228,7 +2280,7 @@ async def inspect_multisupplier_catalog(
     db.add(job)
     await db.flush()
     if not missing_suppliers:
-        outbox_enqueue_import(db, job.id, user.tenant_id)
+        outbox_enqueue_import(db, job.id, user.tenant_id, correlation_id=_rid(request))
     await db.commit()
     await db.refresh(job)
 
@@ -2332,7 +2384,7 @@ async def confirm_multisupplier_import(
 
     job.supplier_decisions = decisions_map
     job.status = "QUEUED"
-    outbox_enqueue_import(db, job.id, user.tenant_id)
+    outbox_enqueue_import(db, job.id, user.tenant_id, correlation_id=_rid(request))
     await db.commit()
     await db.refresh(job)
     await flush_outbox_best_effort()

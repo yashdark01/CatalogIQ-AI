@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import random
+import signal
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -17,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import validate_production_settings
-from app.core.db import AsyncSessionLocal
+from app.core.db import AsyncSessionLocal, engine
 from app.core.metrics import (
     IMPORT_ROWS_PROCESSED_TOTAL,
     IMPORT_STAGE_DURATION_SECONDS,
@@ -32,16 +33,19 @@ from app.core.queue import (
     PUBLISH_DLQ_KEY,
     PUBLISH_STREAM_KEY,
     STREAM_KEY,
+    claim_processed_event,
     enqueue_enrichment,
     enqueue_import,
     enqueue_publish,
     ensure_consumer_group,
+    outbox_enqueue_enrichment,
     outbox_enqueue_import,
+    outbox_enqueue_publish,
     publish_import_event,
     publish_pending_outbox_batch,
     send_to_dlq,
 )
-from app.core.redis import get_redis
+from app.core.redis import close_redis, get_redis
 from app.core.storage import download_to_temp_file
 from app.models import (
     AuditEvent,
@@ -60,10 +64,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logger = logging.getLogger("catalogiq.worker")
 
 MAX_RETRIES = 3
+MAX_LEASE_DEFERS = 6
 BATCH_SIZE = 500
 LEASE_TTL_SECONDS = 180
 LEASE_RENEW_INTERVAL_SECONDS = 60
 PEL_RECLAIM_IDLE_MS = 60_000
+SHUTDOWN_GRACE_SECONDS = 25.0
 
 _LUA_RENEW_LEASE = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -90,6 +96,10 @@ class PermanentJobError(Exception):
 
 class UnknownOutcomeError(RetryableError):
     """External side effect may have succeeded remotely before local commit."""
+
+
+class LeaseBusyError(Exception):
+    """Raised when an active worker still holds the distributed lease for an aggregate."""
 
 
 def _now() -> datetime:
@@ -132,12 +142,13 @@ async def recover_stale_jobs(
     session_factory: async_sessionmaker | None = None,
     stale_after_seconds: int = LEASE_TTL_SECONDS,
 ) -> int:
-    """Reset stale PROCESSING jobs whose Redis lease no longer exists back to QUEUED via outbox."""
+    """Reset stale PROCESSING imports, ENRICHING imports, and PUBLISHING/UNKNOWN_OUTCOME listings via outbox."""
     Session = session_factory or AsyncSessionLocal
     redis = await get_redis()
     cutoff = _now() - timedelta(seconds=stale_after_seconds)
     recovered = 0
     async with Session() as db:
+        # 1. Stale ingestion jobs
         res = await db.execute(
             select(ImportJob).where(
                 ImportJob.status == "PROCESSING",
@@ -151,6 +162,40 @@ async def recover_stale_jobs(
                 outbox_enqueue_import(db, job.id, job.tenant_id)
                 await db.commit()
                 recovered += 1
+
+        # 2. Stale enrichment jobs
+        enr_res = await db.execute(
+            select(ImportJob).where(
+                ImportJob.enrichment_status == "ENRICHING",
+                (
+                    ImportJob.enrichment_heartbeat_at.is_(None)
+                    | (ImportJob.enrichment_heartbeat_at < cutoff)
+                ),
+            )
+        )
+        for job in enr_res.scalars().all():
+            if not await redis.exists(f"lease:enrich:{job.id}"):
+                job.enrichment_status = "QUEUED"
+                job.enrichment_error = "Recovered from stale enrichment worker lease; re-queued."
+                outbox_enqueue_enrichment(db, job.id, job.tenant_id)
+                await db.commit()
+                recovered += 1
+
+        # 3. Stale publishing listings
+        pub_res = await db.execute(
+            select(ChannelListing).where(
+                ChannelListing.status.in_(["PUBLISHING", "UNKNOWN_OUTCOME"]),
+                (ChannelListing.heartbeat_at.is_(None) | (ChannelListing.heartbeat_at < cutoff)),
+            )
+        )
+        for listing in pub_res.scalars().all():
+            if not await redis.exists(f"lock:publish:{listing.id}"):
+                if listing.status == "PUBLISHING":
+                    listing.status = "QUEUED"
+                outbox_enqueue_publish(db, listing.id, listing.tenant_id)
+                await db.commit()
+                recovered += 1
+
     if recovered:
         await publish_pending_outbox_batch(session_factory=Session, batch_size=recovered + 10)
     return recovered
@@ -176,6 +221,9 @@ def _counts_payload(job: ImportJob, step: str, message: str, extra: dict | None 
 async def process_import(
     import_id: str,
     session_factory: async_sessionmaker | None = None,
+    *,
+    event_id: str = "",
+    correlation_id: str = "",
 ) -> None:
     """Process a single import job end-to-end with renewable lease, fencing token, and idempotent upserts."""
     Session = session_factory or AsyncSessionLocal
@@ -185,8 +233,8 @@ async def process_import(
 
     acquired = await redis.set(lease_key, lease_token, nx=True, ex=LEASE_TTL_SECONDS)
     if not acquired:
-        logger.info("Lease already held for import %s; skipping.", import_id)
-        return
+        logger.info("Lease already held for import %s (corr=%s); deferring.", import_id, correlation_id)
+        raise LeaseBusyError(f"Lease already held for import {import_id}")
 
     lease_lost = asyncio.Event()
     renew_task = asyncio.create_task(
@@ -203,6 +251,22 @@ async def process_import(
                 "CANCELLED",
                 "DONE",
             }:
+                return
+            if event_id and not await claim_processed_event(
+                db,
+                tenant_id=job.tenant_id,
+                consumer_group=f"{GROUP_NAME}:import",
+                event_id=event_id,
+                aggregate_type="import_job",
+                aggregate_id=import_id,
+            ):
+                await db.rollback()
+                logger.info(
+                    "Duplicate import delivery ignored (event_id=%s, import=%s, corr=%s).",
+                    event_id,
+                    import_id,
+                    correlation_id,
+                )
                 return
 
             # Load active supplier mapping profile if single-supplier job
@@ -532,6 +596,9 @@ def _select_best_offer(offers: list[SupplierOffer]) -> SupplierOffer | None:
 async def process_publish(
     listing_id: str,
     session_factory: async_sessionmaker | None = None,
+    *,
+    event_id: str = "",
+    correlation_id: str = "",
 ) -> None:
     """Validate and idempotently publish a ChannelListing through its MarketplaceAdapter."""
     from app.services.channels import get_adapter
@@ -541,8 +608,8 @@ async def process_publish(
     lease_key = f"lock:publish:{listing_id}"
     lease_token = str(uuid.uuid4())
     if not await redis.set(lease_key, lease_token, nx=True, ex=LEASE_TTL_SECONDS):
-        logger.info("Lease already held for publish %s; skipping.", listing_id)
-        return
+        logger.info("Lease already held for publish %s (corr=%s); deferring.", listing_id, correlation_id)
+        raise LeaseBusyError(f"Lease already held for publish {listing_id}")
 
     lease_lost = asyncio.Event()
     renew_task = asyncio.create_task(
@@ -554,6 +621,25 @@ async def process_publish(
             listing = res.scalar_one_or_none()
             if listing is None or listing.status == "PUBLISHED":
                 return
+            if event_id and not await claim_processed_event(
+                db,
+                tenant_id=listing.tenant_id,
+                consumer_group=f"{GROUP_NAME}:publish",
+                event_id=event_id,
+                aggregate_type="channel_listing",
+                aggregate_id=listing_id,
+            ):
+                await db.rollback()
+                logger.info(
+                    "Duplicate publish delivery ignored (event_id=%s, listing=%s, corr=%s).",
+                    event_id,
+                    listing_id,
+                    correlation_id,
+                )
+                return
+
+            prev_fence = int(listing.fencing_token or 0)
+            my_fence = prev_fence + 1
 
             cp_res = await db.execute(
                 select(CanonicalProduct).where(CanonicalProduct.id == listing.canonical_product_id)
@@ -626,10 +712,26 @@ async def process_publish(
                 return
 
             prev_status = listing.status
-            listing.status = "PUBLISHING"
-            listing.attempt_count = int(listing.attempt_count or 0) + 1
-            listing.payload = product_payload
+            fence_res = await db.execute(
+                update(ChannelListing)
+                .where(
+                    ChannelListing.id == listing_id,
+                    ChannelListing.fencing_token == prev_fence,
+                )
+                .values(
+                    status="PUBLISHING",
+                    fencing_token=my_fence,
+                    attempt_count=int(listing.attempt_count or 0) + 1,
+                    heartbeat_at=_now(),
+                    payload=product_payload,
+                )
+            )
+            if fence_res.rowcount == 0:
+                await db.rollback()
+                logger.info("Fencing token superseded for publish %s; aborting.", listing_id)
+                return
             await db.commit()
+            await db.refresh(listing)
 
             try:
                 result = None
@@ -640,38 +742,57 @@ async def process_publish(
             except Exception as exc:
                 await db.rollback()
                 async with Session() as err_db:
-                    row = (
-                        await err_db.execute(
-                            select(ChannelListing).where(ChannelListing.id == listing_id)
+                    await err_db.execute(
+                        update(ChannelListing)
+                        .where(
+                            ChannelListing.id == listing_id,
+                            ChannelListing.fencing_token == my_fence,
                         )
-                    ).scalar_one_or_none()
-                    if row is not None:
-                        row.status = "UNKNOWN_OUTCOME"
-                        row.error_message = f"{type(exc).__name__}: {exc}"[:1000]
-                        row.last_error_at = _now()
-                        await err_db.commit()
+                        .values(
+                            status="UNKNOWN_OUTCOME",
+                            error_message=f"{type(exc).__name__}: {exc}"[:1000],
+                            last_error_at=_now(),
+                            heartbeat_at=_now(),
+                        )
+                    )
+                    await err_db.commit()
                 raise UnknownOutcomeError(f"Publish outcome unknown: {exc}") from exc
 
             if lease_lost.is_set():
                 raise RetryableError("Publish lease lost before final commit")
 
-            listing.status = "PUBLISHED"
-            listing.external_listing_id = result["external_listing_id"]
-            listing.payload = result.get("payload") or product_payload
-            listing.response = result
-            listing.error_message = None
-            listing.published_at = _now()
+            fin_res = await db.execute(
+                update(ChannelListing)
+                .where(
+                    ChannelListing.id == listing_id,
+                    ChannelListing.fencing_token == my_fence,
+                )
+                .values(
+                    status="PUBLISHED",
+                    external_listing_id=result["external_listing_id"],
+                    payload=result.get("payload") or product_payload,
+                    response=result,
+                    error_message=None,
+                    published_at=_now(),
+                    heartbeat_at=_now(),
+                )
+            )
+            if fin_res.rowcount == 0:
+                await db.rollback()
+                raise RetryableError("Publish fencing token superseded before commit")
             db.add(
                 AuditEvent(
                     tenant_id=listing.tenant_id,
                     entity_type="channel_listing",
                     entity_id=listing.id,
                     action="PUBLISHED",
+                    correlation_id=correlation_id or None,
                     after_data={
                         "channel": listing.channel,
-                        "external_listing_id": listing.external_listing_id,
+                        "external_listing_id": result["external_listing_id"],
                         "idempotency_key": idem_key,
                         "selected_offer_id": listing.selected_offer_id,
+                        "fencing_token": my_fence,
                     },
                 )
             )
@@ -706,12 +827,40 @@ async def _handle_stream_entry(
     attempt = int(fields.get("attempt", "1"))
     agg_id = fields.get("import_id") or fields.get("listing_id") or ""
     tenant_id = fields.get("tenant_id", "")
+    correlation_id = fields.get("correlation_id", "")
 
     try:
         await handler(fields, msg_id)
         await redis.xack(stream_key, GROUP_NAME, msg_id)
+    except LeaseBusyError as exc:
+        defer_count = int(fields.get("defer_count", "0"))
+        if defer_count < MAX_LEASE_DEFERS:
+            delay = min(15.0, 2.0 + defer_count * 2.0 + random.uniform(0.0, 1.0))
+            logger.info(
+                "Lease busy for %s %s (defer=%d/%d, corr=%s); deferring %.1fs: %s",
+                stream_key,
+                agg_id,
+                defer_count + 1,
+                MAX_LEASE_DEFERS,
+                correlation_id,
+                delay,
+                exc,
+            )
+            await asyncio.sleep(delay)
+            deferred = dict(fields)
+            deferred["defer_count"] = str(defer_count + 1)
+            deferred["event_id"] = str(uuid.uuid4())
+            await retry_enqueue(deferred, attempt)
+            await redis.xack(stream_key, GROUP_NAME, msg_id)
+        else:
+            logger.warning(
+                "Max lease deferrals reached for %s %s (corr=%s); leaving pending in PEL.",
+                stream_key,
+                agg_id,
+                correlation_id,
+            )
     except PermanentJobError as exc:
-        logger.error("Permanent error on %s (%s): %s", stream_key, agg_id, exc)
+        logger.error("Permanent error on %s (%s, corr=%s): %s", stream_key, agg_id, correlation_id, exc)
         await send_to_dlq(
             agg_id,
             tenant_id,
@@ -720,6 +869,7 @@ async def _handle_stream_entry(
             stream_msg_id=msg_id,
             attempt=attempt,
             error_class=type(exc).__name__,
+            correlation_id=correlation_id,
             last_state="PERMANENT_FAILURE",
             payload=fields,
         )
@@ -731,20 +881,24 @@ async def _handle_stream_entry(
             WORKER_RETRIES_TOTAL.labels(stream_key, type(exc).__name__).inc()
             delay = _backoff_with_jitter(attempt)
             logger.warning(
-                "Retrying %s %s (attempt %d/%d) in %.2fs: %s",
+                "Retrying %s %s (attempt %d/%d, corr=%s) in %.2fs: %s",
                 stream_key,
                 agg_id,
                 attempt + 1,
                 MAX_RETRIES,
+                correlation_id,
                 delay,
                 exc,
             )
             await asyncio.sleep(delay)
-            # Enqueue retry BEFORE acknowledging original message so crash never loses work
-            await retry_enqueue(fields, attempt + 1)
+            # Enqueue retry with fresh event_id BEFORE acknowledging original message so crash never loses work
+            retried = dict(fields)
+            retried["defer_count"] = "0"
+            retried["event_id"] = str(uuid.uuid4())
+            await retry_enqueue(retried, attempt + 1)
             await redis.xack(stream_key, GROUP_NAME, msg_id)
         else:
-            logger.error("Exhausted retries on %s (%s); sending to DLQ.", stream_key, agg_id)
+            logger.error("Exhausted retries on %s (%s, corr=%s); sending to DLQ.", stream_key, agg_id, correlation_id)
             await send_to_dlq(
                 agg_id,
                 tenant_id,
@@ -753,6 +907,7 @@ async def _handle_stream_entry(
                 stream_msg_id=msg_id,
                 attempt=attempt,
                 error_class=type(exc).__name__,
+                correlation_id=correlation_id,
                 last_state="RETRY_EXHAUSTED",
                 payload=fields,
             )
@@ -798,11 +953,12 @@ async def _consume_stream(
     handler: Callable[[dict, str], Awaitable[None]],
     retry_enqueue: Callable[[dict, int], Awaitable[str]],
     on_exhausted: Callable[[dict, Exception], Awaitable[None]] | None = None,
+    stop_event: asyncio.Event | None = None,
 ) -> None:
     redis = await get_redis()
     last_reclaim = 0.0
     loop = asyncio.get_running_loop()
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
             now_mono = loop.time()
             if now_mono - last_reclaim >= 15.0:
@@ -811,6 +967,8 @@ async def _consume_stream(
                     redis, stream_key=stream_key, consumer_name=consumer_name
                 )
                 for msg_id, fields in reclaimed:
+                    if stop_event is not None and stop_event.is_set():
+                        return
                     await _handle_stream_entry(
                         redis,
                         stream_key=stream_key,
@@ -853,12 +1011,23 @@ async def _consume_stream(
             await asyncio.sleep(2)
 
 
-async def _consume_imports(consumer_name: str) -> None:
+async def _consume_imports(consumer_name: str, stop_event: asyncio.Event | None = None) -> None:
     async def _handle(fields: dict, _msg_id: str) -> None:
-        await process_import(fields.get("import_id", ""))
+        await process_import(
+            fields.get("import_id", ""),
+            event_id=fields.get("event_id", ""),
+            correlation_id=fields.get("correlation_id", ""),
+        )
 
     async def _retry(fields: dict, next_attempt: int) -> str:
-        return await enqueue_import(fields.get("import_id", ""), fields.get("tenant_id", ""), attempt=next_attempt)
+        return await enqueue_import(
+            fields.get("import_id", ""),
+            fields.get("tenant_id", ""),
+            attempt=next_attempt,
+            event_id=fields.get("event_id") or None,
+            defer_count=int(fields.get("defer_count", "0")),
+            correlation_id=fields.get("correlation_id", ""),
+        )
 
     async def _exhausted(fields: dict, _exc: Exception) -> None:
         import_id = fields.get("import_id", "")
@@ -884,11 +1053,12 @@ async def _consume_imports(consumer_name: str) -> None:
         handler=_handle,
         retry_enqueue=_retry,
         on_exhausted=_exhausted,
+        stop_event=stop_event,
     )
 
 
-async def _consume_enrichments(consumer_name: str) -> None:
-    from app.services.enrichment_service import enrich_import_job
+async def _consume_enrichments(consumer_name: str, stop_event: asyncio.Event | None = None) -> None:
+    from app.services.enrichment_service import BudgetExceededError, enrich_import_job
 
     redis = await get_redis()
 
@@ -896,18 +1066,104 @@ async def _consume_enrichments(consumer_name: str) -> None:
         import_id = fields.get("import_id", "")
         prov = fields.get("provider") or None
         mod = fields.get("model") or None
+        event_id = fields.get("event_id", "")
+        correlation_id = fields.get("correlation_id", "")
         lease_key = f"lease:enrich:{import_id}"
         lease_token = uuid.uuid4().hex
         acquired = await redis.set(lease_key, lease_token, nx=True, ex=LEASE_TTL_SECONDS)
         if not acquired:
-            logger.info("Enrichment lease already held for %s; skipping.", import_id)
-            return
+            logger.info("Enrichment lease already held for %s (corr=%s); deferring.", import_id, correlation_id)
+            raise LeaseBusyError(f"Enrichment lease already held for {import_id}")
+
         lease_lost = asyncio.Event()
         renew_task = asyncio.create_task(
             _renew_lease_loop(redis, lease_key, lease_token, lease_lost=lease_lost)
         )
+        my_fence: int | None = None
         try:
-            await enrich_import_job(import_id, provider=prov, model=mod, lease_lost=lease_lost)
+            async with AsyncSessionLocal() as db:
+                job = (
+                    await db.execute(select(ImportJob).where(ImportJob.id == import_id))
+                ).scalar_one_or_none()
+                if job is None:
+                    return
+                if event_id and not await claim_processed_event(
+                    db,
+                    tenant_id=job.tenant_id,
+                    consumer_group=f"{GROUP_NAME}:enrich",
+                    event_id=event_id,
+                    aggregate_type="enrichment",
+                    aggregate_id=import_id,
+                ):
+                    await db.rollback()
+                    logger.info(
+                        "Duplicate enrichment delivery ignored (event_id=%s, import=%s, corr=%s).",
+                        event_id,
+                        import_id,
+                        correlation_id,
+                    )
+                    return
+
+                prev_fence = int(job.enrichment_fencing_token or 0)
+                my_fence = prev_fence + 1
+                fence_res = await db.execute(
+                    update(ImportJob)
+                    .where(
+                        ImportJob.id == import_id,
+                        ImportJob.enrichment_fencing_token == prev_fence,
+                    )
+                    .values(
+                        enrichment_status="ENRICHING",
+                        enrichment_fencing_token=my_fence,
+                        enrichment_attempt_count=int(job.enrichment_attempt_count or 0) + 1,
+                        enrichment_heartbeat_at=_now(),
+                        enrichment_error=None,
+                    )
+                )
+                if fence_res.rowcount == 0:
+                    await db.rollback()
+                    logger.info("Enrichment fencing token superseded for %s; aborting.", import_id)
+                    return
+                await db.commit()
+
+            try:
+                await enrich_import_job(
+                    import_id,
+                    provider=prov,
+                    model=mod,
+                    lease_lost=lease_lost,
+                    fencing_token=my_fence,
+                )
+            except BudgetExceededError as exc:
+                async with AsyncSessionLocal() as db:
+                    await db.execute(
+                        update(ImportJob)
+                        .where(
+                            ImportJob.id == import_id,
+                            ImportJob.enrichment_fencing_token == my_fence,
+                        )
+                        .values(
+                            enrichment_status="FAILED",
+                            enrichment_heartbeat_at=_now(),
+                            enrichment_error=str(exc)[:1000],
+                        )
+                    )
+                    await db.commit()
+                raise PermanentJobError(str(exc)) from exc
+
+            async with AsyncSessionLocal() as db:
+                await db.execute(
+                    update(ImportJob)
+                    .where(
+                        ImportJob.id == import_id,
+                        ImportJob.enrichment_fencing_token == my_fence,
+                    )
+                    .values(
+                        enrichment_status="COMPLETED",
+                        enrichment_heartbeat_at=_now(),
+                    )
+                )
+                await db.commit()
         finally:
             renew_task.cancel()
             try:
@@ -923,10 +1179,24 @@ async def _consume_enrichments(consumer_name: str) -> None:
             provider=fields.get("provider") or None,
             model=fields.get("model") or None,
             attempt=next_attempt,
+            event_id=fields.get("event_id") or None,
+            defer_count=int(fields.get("defer_count", "0")),
+            correlation_id=fields.get("correlation_id", ""),
         )
 
     async def _exhausted(fields: dict, exc: Exception) -> None:
         import_id = fields.get("import_id", "")
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(ImportJob)
+                .where(ImportJob.id == import_id)
+                .values(
+                    enrichment_status="FAILED",
+                    enrichment_heartbeat_at=_now(),
+                    enrichment_error=str(exc)[:1000],
+                )
+            )
+            await db.commit()
         await publish_import_event(
             import_id,
             {
@@ -943,15 +1213,27 @@ async def _consume_enrichments(consumer_name: str) -> None:
         handler=_handle,
         retry_enqueue=_retry,
         on_exhausted=_exhausted,
+        stop_event=stop_event,
     )
 
 
-async def _consume_publishes(consumer_name: str) -> None:
+async def _consume_publishes(consumer_name: str, stop_event: asyncio.Event | None = None) -> None:
     async def _handle(fields: dict, _msg_id: str) -> None:
-        await process_publish(fields.get("listing_id", ""))
+        await process_publish(
+            fields.get("listing_id", ""),
+            event_id=fields.get("event_id", ""),
+            correlation_id=fields.get("correlation_id", ""),
+        )
 
     async def _retry(fields: dict, next_attempt: int) -> str:
-        return await enqueue_publish(fields.get("listing_id", ""), fields.get("tenant_id", ""), attempt=next_attempt)
+        return await enqueue_publish(
+            fields.get("listing_id", ""),
+            fields.get("tenant_id", ""),
+            attempt=next_attempt,
+            event_id=fields.get("event_id") or None,
+            defer_count=int(fields.get("defer_count", "0")),
+            correlation_id=fields.get("correlation_id", ""),
+        )
 
     async def _exhausted(fields: dict, exc: Exception) -> None:
         listing_id = fields.get("listing_id", "")
@@ -972,12 +1254,15 @@ async def _consume_publishes(consumer_name: str) -> None:
         handler=_handle,
         retry_enqueue=_retry,
         on_exhausted=_exhausted,
+        stop_event=stop_event,
     )
 
 
-async def _run_outbox_publisher(worker_name: str = "worker") -> None:
+async def _run_outbox_publisher(
+    worker_name: str = "worker", stop_event: asyncio.Event | None = None
+) -> None:
     """Continuously drain PostgreSQL outbox_events into Redis Streams and object deletions."""
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
             WORKER_HEARTBEAT_TIMESTAMP.labels(worker_name).set(datetime.now(timezone.utc).timestamp())
             dispatched = await publish_pending_outbox_batch()
@@ -990,29 +1275,40 @@ async def _run_outbox_publisher(worker_name: str = "worker") -> None:
             await asyncio.sleep(1.0)
 
 
-async def _run_feed_scheduler() -> None:
+async def _run_feed_scheduler(stop_event: asyncio.Event | None = None) -> None:
     """Periodically poll due SupplierFeedSchedule rows."""
     from app.services.feed_sync import sync_due_supplier_feeds
 
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
             await sync_due_supplier_feeds()
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Feed scheduler error")
-        await asyncio.sleep(60.0)
+        for _ in range(60):
+            if stop_event is not None and stop_event.is_set():
+                return
+            await asyncio.sleep(1.0)
 
 
 async def run_worker() -> None:
-    """Long-running Redis Streams consumer + outbox publisher + feed scheduler loop."""
+    """Long-running Redis Streams consumer + outbox publisher + feed scheduler loop with graceful shutdown."""
     validate_production_settings()
     consumer_name = f"worker-{uuid.uuid4().hex[:8]}"
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
     await ensure_consumer_group()
     await publish_pending_outbox_batch()
     recovered = await recover_stale_jobs()
     if recovered:
-        logger.info("Recovered %d stale PROCESSING import job(s).", recovered)
+        logger.info("Recovered %d stale job(s)/listing(s).", recovered)
     logger.info(
         "Worker %s listening on streams '%s', '%s', '%s' + outbox…",
         consumer_name,
@@ -1021,13 +1317,28 @@ async def run_worker() -> None:
         PUBLISH_STREAM_KEY,
     )
 
-    await asyncio.gather(
-        _run_outbox_publisher(consumer_name),
-        _run_feed_scheduler(),
-        _consume_imports(consumer_name),
-        _consume_enrichments(consumer_name),
-        _consume_publishes(consumer_name),
-    )
+    tasks = [
+        asyncio.create_task(_run_outbox_publisher(consumer_name, stop_event), name="outbox"),
+        asyncio.create_task(_run_feed_scheduler(stop_event), name="feeds"),
+        asyncio.create_task(_consume_imports(consumer_name, stop_event), name="imports"),
+        asyncio.create_task(_consume_enrichments(consumer_name, stop_event), name="enrichments"),
+        asyncio.create_task(_consume_publishes(consumer_name, stop_event), name="publishes"),
+    ]
+    try:
+        await stop_event.wait()
+        logger.info("Worker %s received shutdown signal; draining in-flight work…", consumer_name)
+        done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await close_redis()
+        await engine.dispose()
+        logger.info("Worker %s shutdown complete.", consumer_name)
 
 
 if __name__ == "__main__":

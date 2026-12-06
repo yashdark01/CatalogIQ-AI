@@ -289,6 +289,8 @@ async def prometheus_metrics(
         DB_POOL_CHECKED_OUT,
         DB_POOL_OVERFLOW,
         DB_POOL_SIZE,
+        OUTBOX_FAILED_COUNT,
+        OUTBOX_OLDEST_PENDING_SECONDS,
         OUTBOX_PENDING_COUNT,
         QUEUE_DLQ_DEPTH,
         QUEUE_OLDEST_PENDING_SECONDS,
@@ -307,12 +309,30 @@ async def prometheus_metrics(
     from app.models import OutboxEvent
 
     try:
+        from datetime import datetime, timezone
+
         pending_outbox = (
             await db.execute(
                 sa.select(sa.func.count(OutboxEvent.id)).where(OutboxEvent.status == "PENDING")
             )
         ).scalar_one()
+        failed_outbox = (
+            await db.execute(
+                sa.select(sa.func.count(OutboxEvent.id)).where(OutboxEvent.status == "FAILED")
+            )
+        ).scalar_one()
+        oldest_pending = (
+            await db.execute(
+                sa.select(sa.func.min(OutboxEvent.created_at)).where(OutboxEvent.status == "PENDING")
+            )
+        ).scalar_one()
         OUTBOX_PENDING_COUNT.set(float(pending_outbox or 0))
+        OUTBOX_FAILED_COUNT.set(float(failed_outbox or 0))
+        if oldest_pending is not None:
+            age_s = max(0.0, (datetime.now(timezone.utc) - oldest_pending).total_seconds())
+            OUTBOX_OLDEST_PENDING_SECONDS.set(age_s)
+        else:
+            OUTBOX_OLDEST_PENDING_SECONDS.set(0.0)
     except Exception:
         pass
 

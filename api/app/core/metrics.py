@@ -80,6 +80,23 @@ OUTBOX_PENDING_COUNT = Gauge(
     "catalogiq_outbox_pending_count",
     "Number of unsent PostgreSQL outbox events",
 )
+OUTBOX_OLDEST_PENDING_SECONDS = Gauge(
+    "catalogiq_outbox_oldest_pending_seconds",
+    "Age in seconds of the oldest pending PostgreSQL outbox event",
+)
+OUTBOX_FAILED_COUNT = Gauge(
+    "catalogiq_outbox_failed_count",
+    "Number of failed PostgreSQL outbox events",
+)
+FEED_SYNC_RUNS_TOTAL = Counter(
+    "catalogiq_feed_sync_runs_total",
+    "Total scheduled supplier feed sync outcomes",
+    ["status"],
+)
+FEED_SYNC_LAST_SUCCESS_TIMESTAMP = Gauge(
+    "catalogiq_feed_sync_last_success_timestamp_seconds",
+    "Unix timestamp of the last successful supplier feed sync",
+)
 WORKER_RETRIES_TOTAL = Counter(
     "catalogiq_worker_retries_total",
     "Total worker message retries by stream and error class",

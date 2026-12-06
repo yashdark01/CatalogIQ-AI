@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     INTERNAL_METRICS_TOKEN: str = ""
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    TRUSTED_PROXY_CIDRS: list[str] = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 
     MAX_UPLOAD_BYTES: int = 20_000_000
 

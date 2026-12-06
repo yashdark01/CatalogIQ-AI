@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useState } from "react";
 import { toast } from "sonner";
+import { extractApiErrorDetail, isStaleVersionConflict } from "@/lib/catalog-helpers";
 import {
   ReviewTask,
   useAssignReviewMutation,
@@ -132,8 +133,12 @@ const ReviewCard = memo(function ReviewCard({ r }: { r: ReviewTask }) {
             : undefined,
       }).unwrap();
       toast.success(`Review ${decision.toLowerCase().replace("_", " ")}`);
-    } catch (err: any) {
-      toast.error(err?.data?.detail || "Failed to submit decision");
+    } catch (err: unknown) {
+      if (isStaleVersionConflict(err)) {
+        toast.error("This item was modified concurrently — please refresh before retrying.");
+      } else {
+        toast.error(extractApiErrorDetail(err, "Failed to submit decision"));
+      }
     }
   }
 

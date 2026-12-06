@@ -46,8 +46,11 @@ The API test suite runs against `catalogue_test` in Postgres alongside Redis and
 # Ensure containers are up
 make up-d
 
-# Run all 132 collected tests including offline AI evaluations (use localhost in .env for DATABASE_URL, REDIS_URL, S3_ENDPOINT when running on host)
+# Run all 138 collected tests including offline AI evaluations (use localhost in .env for DATABASE_URL, REDIS_URL, S3_ENDPOINT when running on host)
 cd api && uv run pytest -v
+
+# Run frontend unit checks and build
+cd web && npx tsc --noEmit && npm run lint && npx vitest run && npm run build
 
 # Run 3-level AI evaluation (Node, Workflow, Application)
 cd api && uv run python -m app.scripts.eval_ai --mode offline
@@ -56,7 +59,8 @@ cd api && uv run python -m app.scripts.eval_ai --mode offline
 cd api && uv run python -m app.scripts.benchmark_import
 ```
 
-### Test Coverage Breakdown (132 Collected Cases)
+### Test Coverage Breakdown (138 Collected Pytest Cases + 11 Vitest Cases + Playwright E2E)
+- `tests/test_review_hardening_p1_p2.py`: Worker `LeaseBusyError` deferral & max-defer PEL retention, stale `ENRICHING`/`PUBLISHING` recovery + `ProcessedEvent` deduplication, CGNAT/IPv6-mapped/userinfo/port SSRF & production fail-closed DNS + two-phase lock-free feed sync, model-aware atomic `TenantBudgetUsage` reservation & reconciliation, admin outbox list/replay & keyset pagination & atomic Lua `429` login rate limiting, parser bomb bounds, and prompt-injection resistance.
 - `tests/test_remaining_features.py`: Remaining composite tenant FKs, mapping preview & rollback activation, offer lifecycle update, product family assignment, bulk row rerun, SSRF-safe scheduled feed sync, single-use password reset tokens, and OpenAPI schema determinism.
 - `tests/test_phase5_platform_enhancements.py`: Admin user/membership management, tenant-scoped DLQ replay, catalog search & taxonomy endpoint, retention purge worker, and preferred/landed-cost offer selection.
 - `tests/test_phase0_rbac_isolation.py`: Supplier-operator isolation across tenant-wide routes, RBAC matrix, custom `COOKIE_NAME`, JTI revocation, `/livez`/`/metrics` protection, and log redaction.
@@ -89,5 +93,16 @@ Before deploying to a live production environment, complete the following harden
 1. **HTTPS & Cookie Security:** Set `ENV=production`, `COOKIE_SECURE=true`, `INTERNAL_METRICS_TOKEN`, and `ALLOW_HASH_EMBEDDINGS=false` behind TLS termination (`docker-compose.prod.yml` + `infra/Caddyfile`, enforced at startup via `validate_production_settings()`).
 2. **Secrets Rotation:** Replace all dev defaults (`JWT_SECRET` >= 32 bytes, `INTERNAL_METRICS_TOKEN`, Postgres, MinIO, seed passwords).
 3. **Live Channel Adapters:** Replace `amazon_sandbox`, `shopify_sandbox`, and `flipkart_sandbox` in `api/app/services/channels.py` with authenticated production API clients.
-4. **Database Migrations & Backups:** Enforce Alembic migrations via the dedicated `migrate` release job (`0001` through `0014+`) and schedule regular `infra/backup_restore.sh backup` runs with periodic restore drills.
-5. **Rate Limiting & Observability:** Add rate limiting on login/upload endpoints, automated Postgres/MinIO backups, Prometheus scraping on `/metrics/prometheus`, worker dead-letter alerting (`dlq_depths` on `/metrics`), and centralized log/metric collection.
+4. **Database Migrations & Backups:** Enforce Alembic migrations via the dedicated `migrate` release job (`0001` through `0018`) and schedule regular `infra/backup_restore.sh backup` runs with periodic restore drills.
+5. **Rate Limiting & Observability:** Atomic Lua Redis login rate limits (`TRUSTED_PROXY_CIDRS`), Prometheus scraping on `/metrics/prometheus` (including `catalogiq_outbox_oldest_pending_seconds`, `catalogiq_outbox_failed_count`, `catalogiq_feed_sync_runs_total`), worker dead-letter alerting (`dlq_depths` on `/metrics`), and centralized log/metric collection.
+
+---
+
+## 4. Operational Runbooks
+
+- **Postgres Backup & Restore Drill:** Run `./infra/backup_restore.sh backup` on cron and periodically restore into a scratch Postgres volume using `./infra/backup_restore.sh restore <backup.sql.gz>` followed by `alembic current && alembic check`.
+- **MinIO Source Retention & Orphan Cleanup:** The background retention loop purges expired `ImportJob` source objects older than `tenant.source_retention_days` (default `90` days) via `storage_delete` outbox events. Re-queue stalled deletions via `GET /api/v1/admin/outbox?status=FAILED` and `POST /api/v1/admin/outbox/{event_id}/replay`.
+- **Redis Persistence & Stream Trimming:** Enable AOF (`appendonly yes` in `docker-compose.yml` / `docker-compose.prod.yml`) so Streams/PEL survive restarts; inspect consumer lag with `REDISCLI XINFO GROUPS catalog:imports` and trim processed history safely using `MAXLEN ~ 100000` during maintenance windows.
+- **Dead-Letter Queue & Outbox Replay:** Inspect `/admin` (or `GET /api/v1/admin/dlq` & `/api/v1/admin/outbox`) when `dlq_depths` or `catalogiq_outbox_failed_count` increases; fix root causes (e.g. supplier credentials or MinIO connectivity), then trigger replay.
+- **JWT & Secret Rotation:** Rotate `JWT_SECRET` during planned maintenance (forces re-login), rotate per-user sessions anytime via `PATCH /api/v1/admin/users/{id}` with `{"revoke_sessions": true}`, and update MinIO/provider keys in `.env` / secrets manager followed by `docker compose up -d api worker`.
+- **Embedding Model Re-Indexing:** When changing `EMBEDDING_MODEL_NAME` (`BAAI/bge-small-en-v1.5` default), run a backfill job to recompute `CanonicalProduct.embedding` vectors and rebuild the `pgvector` HNSW index before enabling matching against the new vector space.

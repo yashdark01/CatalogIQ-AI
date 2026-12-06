@@ -16,6 +16,13 @@ import {
   useUpdateImportMutation,
 } from "@/store/catalogApi";
 import { useAppDispatch } from "@/store/hooks";
+import {
+  LiveImportEvent,
+  TERMINAL_IMPORT_STATUSES,
+  importStatusVariant as statusVariant,
+  importStepIndex as stepIndex,
+  parseImportSseEvent,
+} from "@/lib/catalog-helpers";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -64,20 +71,7 @@ import {
   XCircle,
 } from "lucide-react";
 
-interface LiveEvent {
-  import_id: string;
-  step: string;
-  status: string;
-  message: string;
-  total_rows: number;
-  processed_rows: number;
-  valid_rows: number;
-  review_rows: number;
-  failed_rows: number;
-  mapping_version?: number | null;
-  error_summary?: string | null;
-  timestamp?: string;
-}
+type LiveEvent = LiveImportEvent;
 
 const WORKFLOW_STEPS = [
   { key: "QUEUED", label: "Queued" },
@@ -87,52 +81,6 @@ const WORKFLOW_STEPS = [
   { key: "PERSISTING_BATCH", label: "Validate & Save" },
   { key: "DONE_STEP", label: "Finished" },
 ] as const;
-
-const TERMINAL_STATUSES = new Set([
-  "COMPLETED",
-  "PARTIALLY_COMPLETED",
-  "CANCELLED",
-  "FAILED",
-  "DONE",
-]);
-
-function stepIndex(step: string, status: string): number {
-  if (TERMINAL_STATUSES.has(status)) return 5;
-  switch (step) {
-    case "QUEUED":
-      return 0;
-    case "ACQUIRING_LEASE":
-      return 1;
-    case "DOWNLOADING_FILE":
-      return 2;
-    case "PARSING_BATCH":
-      return 3;
-    case "PERSISTING_BATCH":
-      return 4;
-    default:
-      return status === "PROCESSING" ? 3 : 0;
-  }
-}
-
-function statusVariant(status: string) {
-  switch (status) {
-    case "QUEUED":
-      return "warning";
-    case "PROCESSING":
-      return "secondary";
-    case "COMPLETED":
-    case "DONE":
-    case "VALID":
-      return "success";
-    case "PARTIALLY_COMPLETED":
-    case "REVIEW":
-      return "warning";
-    case "FAILED":
-      return "destructive";
-    default:
-      return "outline";
-  }
-}
 
 function Row({ label, value }: { label: string; value: React.ReactNode }) {
   return (
@@ -197,30 +145,27 @@ export default function ImportDetailPage() {
     es.onopen = () => setSseConnected(true);
 
     es.onmessage = (e) => {
-      try {
-        const data: LiveEvent = JSON.parse(e.data);
-        setLive(data);
-        setEventLog((prev) => {
-          const last = prev[prev.length - 1];
-          if (
-            last &&
-            last.step === data.step &&
-            last.processed_rows === data.processed_rows &&
-            last.status === data.status
-          ) {
-            return prev;
-          }
-          return [...prev.slice(-14), data];
-        });
-
-        if (TERMINAL_STATUSES.has(data.status)) {
-          es.close();
-          setSseConnected(false);
-          refetchJob();
-          refetchRows();
+      const data = parseImportSseEvent(e.data);
+      if (!data) return;
+      setLive(data);
+      setEventLog((prev) => {
+        const last = prev[prev.length - 1];
+        if (
+          last &&
+          last.step === data.step &&
+          last.processed_rows === data.processed_rows &&
+          last.status === data.status
+        ) {
+          return prev;
         }
-      } catch {
-        // ignore heartbeat / malformed
+        return [...prev.slice(-14), data];
+      });
+
+      if (TERMINAL_IMPORT_STATUSES.has(data.status)) {
+        es.close();
+        setSseConnected(false);
+        refetchJob();
+        refetchRows();
       }
     };
 
@@ -500,11 +445,11 @@ export default function ImportDetailPage() {
               const isDone =
                 idx < activeIdx ||
                 (idx === 5 &&
-                  TERMINAL_STATUSES.has(currentStatus) &&
+                  TERMINAL_IMPORT_STATUSES.has(currentStatus) &&
                   currentStatus !== "FAILED");
               const isFailed = idx === activeIdx && currentStatus === "FAILED";
               const isCurrent =
-                idx === activeIdx && !TERMINAL_STATUSES.has(currentStatus);
+                idx === activeIdx && !TERMINAL_IMPORT_STATUSES.has(currentStatus);
 
               return (
                 <div

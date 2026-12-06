@@ -113,6 +113,24 @@ jobs:
         working-directory: api
         run: uv run pytest -v --tb=short --junitxml=pytest-report.xml
 
+      - name: Enforce offline AI evaluation quality gates
+        working-directory: api
+        run: |
+          uv run python -c "
+          import asyncio, json
+          from app.scripts.eval_ai import _run_cli
+          rep = asyncio.run(_run_cli('offline'))
+          print(json.dumps(rep, indent=2))
+          n, w = rep['node_level'], rep['workflow_level']
+          assert n['grounding_detection_precision'] >= 0.95, n
+          assert n['grounding_detection_recall'] >= 0.95, n
+          assert w['enrichment']['precision'] >= 0.95, w['enrichment']
+          assert w['enrichment']['recall'] >= 0.95, w['enrichment']
+          assert w['enrichment']['route_accuracy'] >= 0.95, w['enrichment']
+          assert w['schema_mapping']['target_accuracy'] >= 0.85, w['schema_mapping']
+          assert w['schema_mapping']['incorrect_auto_approval_rate'] == 0.0, w['schema_mapping']
+          "
+
       - name: Run chunked import benchmark
         working-directory: api
         run: uv run python -m app.scripts.benchmark_import

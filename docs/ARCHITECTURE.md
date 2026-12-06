@@ -1,7 +1,7 @@
 # Technical Architecture — CatalogIQ AI
 
 ## 1. System Topology
-CatalogIQ AI runs as a 6-container Docker Compose stack. See [DIAGRAMS.md](DIAGRAMS.md) for the full visual diagrams:
+CatalogIQ AI runs as a 7-service Docker Compose stack (`postgres`, `redis`, `minio`, one-shot `migrate`, `api`, `worker`, `web`) in development and an 8-service stack (adding `caddy` TLS reverse proxy in `docker-compose.prod.yml`) in production. See [DIAGRAMS.md](DIAGRAMS.md) for the full visual diagrams:
 - [System Architecture Diagram](DIAGRAMS.md#1-system-architecture-diagram)
 - [Detailed User Flow Diagram](DIAGRAMS.md#2-detailed-user-flow-diagram)
 - [End-to-End Sequence Diagram](DIAGRAMS.md#3-end-to-end-sequence-diagram-upload-live-sse-ai-enrichment-hitl--publish)
@@ -44,7 +44,7 @@ flowchart LR
 | `api/app/ai/providers.py` | Multi-provider LLM factory (`groq` default `openai/gpt-oss-120b`, `openai`, `anthropic`, `google`). |
 | `api/app/ai/embeddings.py` | Local ONNX product embeddings (`fastembed` `BAAI/bge-small-en-v1.5`, 384-dim) with deterministic offline hash fallback. |
 | `api/app/ai/graph.py` | 4-node LangGraph enrichment & grounding pipeline (`load_evidence -> extract_and_classify -> validate_output -> calculate_quality`) with `include_raw=True` token tracking, category evidence validation, and retry/timeout guards. |
-| `api/app/services/matching.py` | 3-stage Hybrid Product Matching (`ALGORITHM_VERSION = "2.0"`): Exact Barcode + `pg_trgm` Lexical + `pgvector` Semantic RRF + Variant Conflict Guard. |
+| `api/app/services/matching.py` | 3-stage Hybrid Product Matching (`ALGORITHM_VERSION = "3.0"`): Exact Barcode + `pg_trgm` Lexical + `pgvector` Semantic RRF + Unit Normalization & Variant Conflict Guard. |
 | `api/app/services/enrichment_service.py` | Orchestrates concurrent enrichment (`asyncio.Semaphore(5)`), failure-safe caching, hybrid matching, idempotent `CanonicalProduct`/`SupplierOffer`/`ReviewTask` persistence. |
 | `api/app/services/channels.py` | Channel adapter registry (`amazon_sandbox`, `shopify_sandbox`, `flipkart_sandbox`) for publish & remote status reconciliation. |
 | `web/src/store/catalogApi.ts` | RTK Query API slice for all frontend-to-backend calls with cache tag invalidation. |

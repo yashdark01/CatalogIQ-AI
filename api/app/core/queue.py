@@ -8,12 +8,13 @@ from typing import Any
 
 from redis.exceptions import ResponseError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.db import AsyncSessionLocal
 from app.core.redis import get_redis
 from app.core.storage import delete_object
-from app.models import OutboxEvent
+from app.models import OutboxEvent, ProcessedEvent
 
 logger = logging.getLogger("catalogiq.queue")
 
@@ -49,6 +50,8 @@ async def enqueue_import(
     tenant_id: str,
     attempt: int = 1,
     event_id: str | None = None,
+    defer_count: int = 0,
+    correlation_id: str = "",
 ) -> str:
     """Push an import job onto the Redis Stream."""
     r = await get_redis()
@@ -60,6 +63,8 @@ async def enqueue_import(
             "import_id": import_id,
             "tenant_id": tenant_id,
             "attempt": str(attempt),
+            "defer_count": str(defer_count),
+            "correlation_id": correlation_id,
             "schema_version": PAYLOAD_SCHEMA_VERSION,
         },
     )
@@ -72,6 +77,8 @@ async def enqueue_enrichment(
     model: str | None = None,
     attempt: int = 1,
     event_id: str | None = None,
+    defer_count: int = 0,
+    correlation_id: str = "",
 ) -> str:
     """Push an AI enrichment + matching job onto the Redis Stream."""
     r = await get_redis()
@@ -85,6 +92,8 @@ async def enqueue_enrichment(
             "provider": provider or "",
             "model": model or "",
             "attempt": str(attempt),
+            "defer_count": str(defer_count),
+            "correlation_id": correlation_id,
             "schema_version": PAYLOAD_SCHEMA_VERSION,
         },
     )
@@ -95,6 +104,8 @@ async def enqueue_publish(
     tenant_id: str,
     attempt: int = 1,
     event_id: str | None = None,
+    defer_count: int = 0,
+    correlation_id: str = "",
 ) -> str:
     """Push a marketplace publishing job onto the Redis Stream."""
     r = await get_redis()
@@ -106,6 +117,8 @@ async def enqueue_publish(
             "listing_id": listing_id,
             "tenant_id": tenant_id,
             "attempt": str(attempt),
+            "defer_count": str(defer_count),
+            "correlation_id": correlation_id,
             "schema_version": PAYLOAD_SCHEMA_VERSION,
         },
     )
@@ -139,6 +152,7 @@ def outbox_enqueue_import(
     import_id: str,
     tenant_id: str,
     attempt: int = 1,
+    correlation_id: str = "",
 ) -> OutboxEvent:
     return add_outbox_event(
         db,
@@ -146,7 +160,12 @@ def outbox_enqueue_import(
         aggregate_type="import_job",
         aggregate_id=import_id,
         stream_key=STREAM_KEY,
-        payload={"import_id": import_id, "tenant_id": tenant_id, "attempt": str(attempt)},
+        payload={
+            "import_id": import_id,
+            "tenant_id": tenant_id,
+            "attempt": str(attempt),
+            "correlation_id": correlation_id,
+        },
     )
 
 
@@ -157,6 +176,7 @@ def outbox_enqueue_enrichment(
     provider: str | None = None,
     model: str | None = None,
     attempt: int = 1,
+    correlation_id: str = "",
 ) -> OutboxEvent:
     return add_outbox_event(
         db,
@@ -170,6 +190,7 @@ def outbox_enqueue_enrichment(
             "provider": provider or "",
             "model": model or "",
             "attempt": str(attempt),
+            "correlation_id": correlation_id,
         },
     )
 
@@ -179,6 +200,7 @@ def outbox_enqueue_publish(
     listing_id: str,
     tenant_id: str,
     attempt: int = 1,
+    correlation_id: str = "",
 ) -> OutboxEvent:
     return add_outbox_event(
         db,
@@ -186,8 +208,42 @@ def outbox_enqueue_publish(
         aggregate_type="channel_listing",
         aggregate_id=listing_id,
         stream_key=PUBLISH_STREAM_KEY,
-        payload={"listing_id": listing_id, "tenant_id": tenant_id, "attempt": str(attempt)},
+        payload={
+            "listing_id": listing_id,
+            "tenant_id": tenant_id,
+            "attempt": str(attempt),
+            "correlation_id": correlation_id,
+        },
     )
+
+
+async def claim_processed_event(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    consumer_group: str,
+    event_id: str,
+    aggregate_type: str,
+    aggregate_id: str,
+) -> bool:
+    """Record event_id atomically; returns True if newly claimed, False if already processed."""
+    if not event_id:
+        return True
+    stmt = (
+        pg_insert(ProcessedEvent)
+        .values(
+            id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            consumer_group=consumer_group,
+            event_id=event_id,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            created_at=datetime.now(timezone.utc),
+        )
+        .on_conflict_do_nothing(constraint="uq_processed_consumer_event")
+    )
+    res = await db.execute(stmt)
+    return bool(res.rowcount and res.rowcount > 0)
 
 
 def outbox_enqueue_storage_delete(

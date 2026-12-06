@@ -181,7 +181,7 @@ flowchart TD
 
 ### Theory & Explanation: Grounded AI & 3-Stage Hybrid Entity Resolution
 - **Grounded Extraction (Anti-Hallucination):** The 4-node LangGraph pipeline (`load_evidence -> extract_and_classify -> validate_output -> calculate_quality`) captures real token usage (`include_raw=True`), retries transient LLM errors without poisoning the `enrichment_runs` cache, and strips any brand, model, category, or attribute claim not supported by its cited source field.
-- **3-Stage Hybrid Matching (`ALGORITHM_VERSION = "2.0"`):**
+- **3-Stage Hybrid Matching (`ALGORITHM_VERSION = "3.0"`):**
   - **Stage A:** Exact `barcode` (GTIN/EAN/UPC) lookup merges identical products across suppliers.
   - **Stage B (Lexical + Semantic RRF):** Retrieves top candidates from both PostgreSQL `pg_trgm`/ranked `ilike` and `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim) `pgvector` cosine similarity, fused via **Reciprocal Rank Fusion (RRF)**.
   - **Stage C (Scorer & Variant Guard):** Combines `brand`, `model`, `title`, `vector`, and `attributes` signals while blocking auto-merges whenever `size`, `colour`/`color`, `capacity`, `voltage`, or `pack_quantity` conflict.

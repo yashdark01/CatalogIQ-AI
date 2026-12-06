@@ -24,10 +24,11 @@ from app.core.queue import (
     PUBLISH_STREAM_KEY,
     STREAM_KEY,
     ensure_consumer_group,
+    flush_outbox_best_effort,
 )
 from app.core.redis import get_redis
 from app.core.security import hash_password, sha256_hex
-from app.models import AuditEvent, Supplier, SupplierMembership, Tenant, User, UserActionToken
+from app.models import AuditEvent, OutboxEvent, Supplier, SupplierMembership, Tenant, User, UserActionToken
 
 
 class EmailSender(Protocol):
@@ -505,3 +506,110 @@ async def issue_user_reset_token(
     if settings.ENV.lower() != "production":
         payload["token"] = raw_token
     return _envelope(payload, _rid(request))
+
+
+@router.get("/outbox")
+async def list_outbox_events(
+    request: Request,
+    status_filter: str = Query(default="FAILED", alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Inspect tenant outbox counts, oldest pending age, and events for operational visibility."""
+    require_permission(user, "admin.manage")
+    from sqlalchemy import func
+
+    counts_rows = (
+        await db.execute(
+            select(OutboxEvent.status, func.count(OutboxEvent.id))
+            .where(OutboxEvent.tenant_id == user.tenant_id)
+            .group_by(OutboxEvent.status)
+        )
+    ).all()
+    oldest_pending = (
+        await db.execute(
+            select(func.min(OutboxEvent.created_at)).where(
+                OutboxEvent.tenant_id == user.tenant_id,
+                OutboxEvent.status == "PENDING",
+            )
+        )
+    ).scalar_one()
+    oldest_age_s = (
+        round(max(0.0, (datetime.now(timezone.utc) - oldest_pending).total_seconds()), 2)
+        if oldest_pending is not None
+        else 0.0
+    )
+    events = (
+        await db.execute(
+            select(OutboxEvent)
+            .where(
+                OutboxEvent.tenant_id == user.tenant_id,
+                OutboxEvent.status == status_filter.upper(),
+            )
+            .order_by(OutboxEvent.created_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    return _envelope(
+        {
+            "counts": {s: int(c) for s, c in counts_rows},
+            "oldest_pending_seconds": oldest_age_s,
+            "events": [
+                {
+                    "id": e.id,
+                    "aggregate_type": e.aggregate_type,
+                    "aggregate_id": e.aggregate_id,
+                    "stream_key": e.stream_key,
+                    "status": e.status,
+                    "attempts": e.attempts,
+                    "last_error": e.last_error,
+                    "created_at": e.created_at.isoformat(),
+                }
+                for e in events
+            ],
+        },
+        _rid(request),
+    )
+
+
+@router.post("/outbox/{event_id}/replay")
+async def replay_outbox_event(
+    event_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Reset a tenant-owned FAILED/PENDING outbox event to PENDING for immediate dispatch."""
+    require_permission(user, "admin.manage")
+    ev = (
+        await db.execute(
+            select(OutboxEvent).where(
+                OutboxEvent.id == event_id,
+                OutboxEvent.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if ev is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Outbox event not found")
+    if ev.status == "PUBLISHED":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Outbox event already published")
+
+    ev.status = "PENDING"
+    ev.attempts = 0
+    ev.next_attempt_at = datetime.now(timezone.utc)
+    ev.last_error = None
+    db.add(
+        AuditEvent(
+            tenant_id=user.tenant_id,
+            actor_id=user.id,
+            entity_type="outbox_event",
+            entity_id=ev.id,
+            action="OUTBOX_REPLAYED",
+            after_data={"aggregate_type": ev.aggregate_type, "aggregate_id": ev.aggregate_id},
+            correlation_id=_rid(request),
+        )
+    )
+    await db.commit()
+    await flush_outbox_best_effort()
+    return _envelope({"replayed": True, "id": ev.id, "status": "PENDING"}, _rid(request))

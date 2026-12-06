@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 from datetime import datetime, timezone
 
 import jwt
@@ -46,6 +47,37 @@ def _rid(request: Request) -> str:
     return request.headers.get("X-Request-Id", "")
 
 
+_DUMMY_PASSWORD_HASH = hash_password("catalogiq_dummy_constant_timing_secret")
+
+_LUA_RATE_LIMIT_INCR = """
+local c = redis.call("incr", KEYS[1])
+if c == 1 then
+    redis.call("expire", KEYS[1], tonumber(ARGV[1]))
+end
+return c
+"""
+
+
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if not xff or peer == "unknown":
+        return peer
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+        trusted = any(
+            peer_ip in ipaddress.ip_network(cidr, strict=False)
+            for cidr in settings.TRUSTED_PROXY_CIDRS
+        )
+        if trusted:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return str(ipaddress.ip_address(first))
+    except ValueError:
+        pass
+    return peer
+
+
 async def _check_login_rate_limit(ip: str, email: str) -> None:
     r = await get_redis()
     max_attempts = settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS
@@ -60,11 +92,9 @@ async def _check_login_rate_limit(ip: str, email: str) -> None:
 
 async def _record_login_failure(ip: str, email: str) -> None:
     r = await get_redis()
-    win = settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    win = str(settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS)
     for key in (f"rl:login:ip:{ip}", f"rl:login:acct:{email}"):
-        cnt = await r.incr(key)
-        if cnt == 1:
-            await r.expire(key, win)
+        await r.eval(_LUA_RATE_LIMIT_INCR, 1, key, win)
 
 
 async def _clear_login_failures(ip: str, email: str) -> None:
@@ -80,7 +110,7 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ):
     email = body.email.strip().lower()
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _client_ip(request)
     await _check_login_rate_limit(client_ip, email)
 
     stmt = select(User).where(User.email == email, User.is_active.is_(True))
@@ -91,6 +121,12 @@ async def login(
     stmt = stmt.order_by(User.created_at.asc())
     result = await db.execute(stmt)
     users = list(result.scalars().all())
+
+    # Constant-time Argon2 path when no matching email exists to prevent timing user enumeration
+    if not users:
+        verify_password(body.password, _DUMMY_PASSWORD_HASH)
+        await _record_login_failure(client_ip, email)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     # If multiple active tenants share this email and no tenant_slug was specified, avoid ambiguous password match
     matching = [u for u in users if verify_password(body.password, u.password_hash)]

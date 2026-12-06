@@ -6,8 +6,10 @@ import {
   useCreateAdminUserMutation,
   useGetAdminUsersQuery,
   useGetDlqEntriesQuery,
+  useGetOutboxEventsQuery,
   useGetTenantSettingsQuery,
   useReplayDlqEntryMutation,
+  useReplayOutboxEventMutation,
   useUpdateAdminUserMutation,
   useUpdateTenantSettingsMutation,
 } from "@/store/catalogApi";
@@ -21,10 +23,12 @@ export default function AdminPage() {
   const { data: users = [] } = useGetAdminUsersQuery();
   const { data: settings } = useGetTenantSettingsQuery();
   const { data: dlq = [] } = useGetDlqEntriesQuery();
+  const { data: outbox } = useGetOutboxEventsQuery();
   const [createUser] = useCreateAdminUserMutation();
   const [updateUser] = useUpdateAdminUserMutation();
   const [updateSettings] = useUpdateTenantSettingsMutation();
   const [replayDlq] = useReplayDlqEntryMutation();
+  const [replayOutbox] = useReplayOutboxEventMutation();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -179,6 +183,47 @@ export default function AdminPage() {
                 >
                   Replay
                 </Button>
+              </div>
+            ))
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">
+            Transactional Outbox ({outbox?.counts?.PENDING ?? 0} pending, {outbox?.counts?.FAILED ?? 0} failed)
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          {!outbox || outbox.events.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No outbox events recorded.</p>
+          ) : (
+            outbox.events.map((ev) => (
+              <div key={ev.id} className="flex items-center justify-between border rounded-md p-2.5 text-sm">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs">{ev.aggregate_type} • {ev.aggregate_id}</span>
+                    <Badge variant={ev.status === "FAILED" ? "destructive" : ev.status === "PENDING" ? "warning" : "secondary"}>
+                      {ev.status}
+                    </Badge>
+                  </div>
+                  {ev.last_error && (
+                    <div className="text-xs text-muted-foreground">{ev.last_error}</div>
+                  )}
+                </div>
+                {(ev.status === "FAILED" || ev.status === "PENDING") && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={async () => {
+                      await replayOutbox(ev.id);
+                      toast.success("Outbox event queued for replay");
+                    }}
+                  >
+                    Replay
+                  </Button>
+                )}
               </div>
             ))
           )}

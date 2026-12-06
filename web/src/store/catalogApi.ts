@@ -1,4 +1,5 @@
 import { BaseQueryFn, FetchArgs, FetchBaseQueryError, createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import { unwrapApiEnvelope } from "@/lib/catalog-helpers";
 
 export interface User {
   id: string;
@@ -186,6 +187,23 @@ export interface ChannelListing {
   updated_at: string;
 }
 
+export interface OutboxEventItem {
+  id: string;
+  aggregate_type: string;
+  aggregate_id: string;
+  stream_key: string;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface OutboxSummary {
+  counts: Record<string, number>;
+  oldest_pending_seconds: number;
+  events: OutboxEventItem[];
+}
+
 export interface DashboardStats {
   suppliers: number;
   imports: number;
@@ -219,9 +237,9 @@ const baseQuery: BaseQueryFn<string | FetchArgs, unknown, FetchBaseQueryError> =
   if (result.error) {
     return result;
   }
-  const payload = result.data as any;
+  const payload = result.data;
   if (payload && typeof payload === "object" && "data" in payload) {
-    return { data: payload.data };
+    return { data: unwrapApiEnvelope(payload) };
   }
   return result;
 };
@@ -537,6 +555,14 @@ export const catalogApi = createApi({
       query: (body) => ({ url: "/admin/dlq/replay", method: "POST", body }),
       invalidatesTags: ["Admin", "ImportJob"],
     }),
+    getOutboxEvents: builder.query<OutboxSummary, string | void>({
+      query: (status) => (status ? `/admin/outbox?status=${encodeURIComponent(status)}` : "/admin/outbox"),
+      providesTags: ["Admin"],
+    }),
+    replayOutboxEvent: builder.mutation<{ replayed: boolean; id: string; status: string }, string>({
+      query: (eventId) => ({ url: `/admin/outbox/${eventId}/replay`, method: "POST" }),
+      invalidatesTags: ["Admin", "ImportJob"],
+    }),
   }),
 });
 
@@ -581,4 +607,6 @@ export const {
   useUpdateTenantSettingsMutation,
   useGetDlqEntriesQuery,
   useReplayDlqEntryMutation,
+  useGetOutboxEventsQuery,
+  useReplayOutboxEventMutation,
 } = catalogApi;

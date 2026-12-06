@@ -215,6 +215,16 @@ class ImportJob(Base):
     last_error_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
     last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    enrichment_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    enrichment_fencing_token: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    enrichment_attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    enrichment_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    enrichment_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
 
@@ -549,10 +559,15 @@ class EnrichmentRun(Base):
         String(36), ForeignKey("supplier_products.id"), nullable=False
     )
     model_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(50), nullable=True)
     prompt_version: Mapped[str] = mapped_column(String(50), nullable=False)
     schema_version: Mapped[str] = mapped_column(String(50), nullable=False)
     embedding_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     matching_algorithm_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cached_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_cost_usd: Mapped[float | None] = mapped_column(Numeric(12, 6), nullable=True)
     input_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     output: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -651,6 +666,8 @@ class ChannelListing(Base):
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     selected_offer_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    fencing_token: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text("0"))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     payload: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     response: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -673,6 +690,7 @@ class SupplierFeedSchedule(Base):
             ["users.tenant_id", "users.id"],
             name="fk_feed_schedule_tenant_user",
         ),
+        Index("ix_feed_schedules_due", "is_enabled", "next_run_at", "claimed_until"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -686,6 +704,8 @@ class SupplierFeedSchedule(Base):
     last_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
@@ -733,4 +753,37 @@ class OutboxEvent(Base):
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class TenantBudgetUsage(Base):
+    __tablename__ = "tenant_budget_usage"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "month_key", name="uq_budget_tenant_month"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=False)
+    month_key: Mapped[str] = mapped_column(String(7), nullable=False)
+    reserved_usd: Mapped[float] = mapped_column(
+        Numeric(12, 6), nullable=False, default=0, server_default=text("0")
+    )
+    spent_usd: Mapped[float] = mapped_column(
+        Numeric(12, 6), nullable=False, default=0, server_default=text("0")
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+
+
+class ProcessedEvent(Base):
+    __tablename__ = "processed_events"
+    __table_args__ = (
+        UniqueConstraint("consumer_group", "event_id", name="uq_processed_consumer_event"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=False)
+    consumer_group: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    aggregate_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    aggregate_id: Mapped[str] = mapped_column(String(100), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)

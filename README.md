@@ -10,7 +10,7 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 - **Intelligent Schema Mapping Engine (`/suppliers/[id]/mappings`, `/api/v1/mappings/*`):** Bounded file profiling, header normalisation & collision detection, curated aliases (`product_name -> title`), semantic ranking, timeout-safe LLM fallback, schema drift detection, concurrency-safe versioned supplier profiles, and strict approval validation (blocks invalid/incompatible mappings).
 - **Real-Time Worker & SSE Progress (`/imports/[id]`):** Isolated concurrent Redis Streams consumer loops (`catalog:imports`, `catalog:enrich`, `catalog:publish`) with Redis lease locking, retry backoff, dead-letter queues (`dlq`), live Server-Sent Events (SSE), cancel, retry, rename, cascade delete, and full failed-row CSV export.
 - **Grounded Multi-Provider AI Enrichment:** 4-node LangGraph pipeline (`load_evidence -> extract_and_classify -> validate_output -> calculate_quality`) with `include_raw=True` token accounting, `asyncio.wait_for` timeouts + retries, category evidence validation, and failure-safe caching supporting **Groq** (`openai/gpt-oss-120b` default), **OpenAI**, **Anthropic**, and **Google Gemini**.
-- **3-Stage Hybrid Entity Matching (`ALGORITHM_VERSION = "2.0"`):** Exact barcode (`gtin`/`ean`/`upc`) matching + PostgreSQL `pg_trgm` lexical + local ONNX `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim) `pgvector` HNSW semantic retrieval fused via **Reciprocal Rank Fusion (RRF)**, with variant-conflict protection routing ambiguous matches to HITL review.
+- **3-Stage Hybrid Entity Matching (`ALGORITHM_VERSION = "3.0"`):** Exact barcode (`gtin`/`ean`/`upc`) matching + PostgreSQL `pg_trgm` lexical + local ONNX `fastembed` (`BAAI/bge-small-en-v1.5`, 384-dim) `pgvector` HNSW semantic retrieval fused via **Reciprocal Rank Fusion (RRF)**, with unit-normalized attribute checks and variant-conflict protection routing ambiguous matches to HITL review.
 - **Human-in-the-Loop (HITL) Review Queue (`/reviews`):** Visual side-by-side comparison and JSON inspector, `APPROVED` / `REJECTED` / `EDIT_APPROVE` / `MERGE` actions, optimistic concurrency (`expected_version`), and immutable `AuditEvent` history.
 - **Approval & Marketplace Publishing (`/products`, `/listings`):** Approve canonical products, queue publishing to sandbox channels (`amazon_sandbox`, `shopify_sandbox`, `flipkart_sandbox`), and reconcile remote listing status.
 
@@ -21,11 +21,11 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 | Document | Description |
 | :--- | :--- |
 | [Product Requirements Document (PRD)](docs/PRD.md) | Product vision, RBAC roles, functional & non-functional requirements, production roadmap |
-| [Technical Architecture](docs/ARCHITECTURE.md) | 6-service topology, repository layout, data flow, and engineering patterns |
+| [Technical Architecture](docs/ARCHITECTURE.md) | 7-service dev / 8-service prod topology, repository layout, data flow, and engineering patterns |
 | [Intelligent Schema Mapping Engine](docs/INTELLIGENT_SCHEMA_MAPPING_DESIGN.md) | Hybrid rules + semantic + LLM schema mapping & 6-step wizard specification |
 | [System, User Flow, Sequence & Workflow Diagrams](docs/DIAGRAMS.md) | Mermaid diagrams with detailed theory & explanations |
-| [API Reference](docs/API_REFERENCE.md) | Complete specification of all 32 endpoints, payloads, and error codes |
-| [Setup, Testing & Production Readiness](docs/DEPLOYMENT_AND_TESTING.md) | Testing breakdown (101 pytest cases) and production hardening checklist |
+| [API Reference](docs/API_REFERENCE.md) | Complete specification of endpoints, keyset pagination, admin outbox/DLQ, payloads, and error codes |
+| [Setup, Testing & Production Readiness](docs/DEPLOYMENT_AND_TESTING.md) | Testing breakdown (138 pytest cases, 11 Vitest unit tests, Playwright E2E), operational runbooks, and production hardening checklist |
 
 ---
 
@@ -33,6 +33,7 @@ An end-to-end multi-tenant B2B catalogue ingestion, AI enrichment, entity matchi
 
 | Service | Stack / Image | Host Port | Purpose |
 | :--- | :--- | :--- | :--- |
+| `migrate` | Same `api` image (one-shot init) | — | Runs `alembic upgrade head` before `api` and `worker` start |
 | `web` | Next.js 15, TypeScript, Tailwind CSS, shadcn/ui, RTK Query | `3000` | Web UI & `/api/*` proxy to `api` |
 | `api` | FastAPI (Python 3.12, `uv`, SQLAlchemy 2 async) | `8000` | REST API, SSE streams, `/health`, `/metrics`, `/metrics/prometheus` |
 | `worker` | Python async worker (`app.worker`) | — | Isolated Redis Streams consumers (ingestion, AI, publish + DLQs) |
@@ -81,7 +82,7 @@ Review and update `.env` as needed:
 | `GROQ_API_KEY` | *(empty)* | Required for Groq AI enrichment |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GOOGLE_API_KEY` | *(empty)* | Optional keys if switching AI providers in the UI |
 
-### 2. Build & Start All 6 Containers
+### 2. Build & Start All Stack Services (7 Dev / 8 Prod with Caddy)
 
 ```bash
 make up-d
@@ -153,7 +154,7 @@ npm run dev
 
 ## Running Tests
 
-Ensure `postgres`, `redis`, and `minio` are running (`make up-d`) and `.env` points `DATABASE_URL`, `REDIS_URL`, and `S3_ENDPOINT` at `localhost` when running on the host, then run the `pytest` suite (132 collected cases including offline AI evaluations):
+Ensure `postgres`, `redis`, and `minio` are running (`make up-d`) and `.env` points `DATABASE_URL`, `REDIS_URL`, and `S3_ENDPOINT` at `localhost` when running on the host, then run the `pytest` suite (138 collected cases including offline AI evaluations):
 
 ```bash
 make test
@@ -172,7 +173,7 @@ make test
 | `make restart` | `docker compose up -d` |
 | `make ps` | `docker compose ps` |
 | `make seed` | Seed demo tenant, admin user, and supplier |
-| `make test` | Run `cd api && uv run pytest -v` (132 collected tests including `test_ai_eval.py`) |
+| `make test` | Run `cd api && uv run pytest -v` (138 collected tests including `test_ai_eval.py`) |
 | `make logs` | Tail all container logs |
 | `make logs-worker` | Tail worker logs |
 | `make shell-api` / `shell-worker` / `shell-web` | Open an interactive shell in the container |

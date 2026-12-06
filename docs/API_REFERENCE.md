@@ -76,13 +76,13 @@ All endpoints (except `GET /health`, `POST /api/v1/auth/login`, and `POST /api/v
 
 | Method | Path | Roles | Success | Description & Key Failure Cases |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/catalog/products` | Any | `200` | Query: `limit`, `offset`. Lists canonical products with offers & attributes. |
+| `GET` | `/api/v1/catalog/products` | Any | `200` | Query: `limit`, `offset`, `cursor`. Lists canonical products with offers, attributes, and `meta: {next_cursor, has_more}` keyset pagination. |
 | `POST` | `/api/v1/catalog/products/{product_id}/approve` | `tenant_admin`, `catalogue_manager`, `reviewer` | `200` | Marks product `APPROVED` and logs `AuditEvent`. `403`, `404`. |
 | `POST` | `/api/v1/catalog/products/{product_id}/publish` | `tenant_admin`, `catalogue_manager` | `202` | Body: `{channel}`. Requires `APPROVED` (`409`). `422` invalid channel. |
-| `GET` | `/api/v1/catalog/reviews` | Any | `200` | Query: `status` (`PENDING` default). Lists review tasks with source, AI, and match context. |
+| `GET` | `/api/v1/catalog/reviews` | Any | `200` | Query: `status` (`PENDING` default), `cursor`, `limit`, `offset`. Lists review tasks with `meta: {next_cursor, has_more}` keyset pagination. |
 | `POST` | `/api/v1/catalog/reviews/{review_id}/assign` | `tenant_admin`, `catalogue_manager`, `reviewer` | `200` | Assigns review task to current user and logs `AuditEvent`. `403`, `404`. |
 | `POST` | `/api/v1/catalog/reviews/{review_id}/decide` | `tenant_admin`, `catalogue_manager`, `reviewer` | `200` | Body: `{decision, note?, expected_version?, field_overrides?, target_canonical_id?}`. `422` bad decision, `409` stale version. |
-| `GET` | `/api/v1/catalog/audit` | Any | `200` | Lists tenant `AuditEvent` log entries. |
+| `GET` | `/api/v1/catalog/audit` | Any | `200` | Query: `entity_id`, `cursor`, `limit`, `offset`. Lists tenant `AuditEvent` log entries with `meta: {next_cursor, has_more}` keyset pagination. |
 | `GET` | `/api/v1/catalog/listings` | Any | `200` | Lists `ChannelListing` records. |
 | `POST` | `/api/v1/catalog/listings/{listing_id}/reconcile` | Any | `200` | Queries remote adapter status. `404`, `409 "Listing has no external_listing_id to reconcile"`. |
 | `GET` | `/api/v1/catalog/dashboard` | Any | `200` | Returns pipeline KPI counts (`suppliers`, `imports`, `pending_reviews`, `canonical_products`, `approved_products`, `published_listings`). |
@@ -101,3 +101,18 @@ All endpoints (except `GET /health`, `POST /api/v1/auth/login`, and `POST /api/v
 | `POST` | `/api/v1/mappings/{mapping_run_id}/approve` | `IMPORT_ALLOWED_ROLES` | `200` | Body: `{save_profile, profile_name}`. Approves mapping run, optionally saves a versioned `SupplierMappingProfile` (serialized with `FOR UPDATE`), and writes `AuditEvent`. `422` if `blocked` or any invalid mapped field; `409` on version conflict. |
 | `POST` | `/api/v1/mappings/{mapping_run_id}/reject` | `IMPORT_ALLOWED_ROLES` + Supplier access | `200` | Marks mapping run `rejected` (enforces `require_supplier_access`). `403`, `404`. |
 | `POST` | `/api/v1/suppliers/{supplier_id}/mapping-profiles/{profile_id}/validate` | Supplier access | `200` | Multipart `file`. Checks incoming file against a saved profile for schema drift (`added`, `removed`, `type_changed`). |
+
+---
+
+## 8. Administration, Budgets, Outbox & DLQ
+
+| Method | Path | Roles | Success | Description & Key Failure Cases |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/admin/users` | `tenant_admin` | `200` | Lists tenant users and supplier memberships. |
+| `POST` | `/api/v1/admin/users` | `tenant_admin` | `201` | Creates a tenant user with optional supplier memberships. |
+| `PATCH` | `/api/v1/admin/users/{user_id}` | `tenant_admin` | `200` | Updates role, active flag, or bumps `token_version` to revoke active sessions. |
+| `GET` / `PATCH` | `/api/v1/admin/tenant/settings` | `tenant_admin` | `200` | Reads/updates tenant `ai_monthly_budget_usd` and `source_retention_days`. |
+| `GET` | `/api/v1/admin/dlq` | `tenant_admin` | `200` | Lists tenant-scoped Redis Streams dead-letter queue entries. |
+| `POST` | `/api/v1/admin/dlq/replay` | `tenant_admin` | `200` | Replays a DLQ stream entry back onto the active queue and deletes it from DLQ. |
+| `GET` | `/api/v1/admin/outbox` | `tenant_admin` | `200` | Query: `status`, `limit`. Lists `OutboxEvent` counts (`PENDING`/`PUBLISHED`/`FAILED`), `oldest_pending_seconds`, and recent events. |
+| `POST` | `/api/v1/admin/outbox/{event_id}/replay` | `tenant_admin` | `200` | Resets a `FAILED`/`PENDING` outbox event (`status="PENDING"`, `attempts=0`) and triggers immediate dispatch. `404`, `409`. |

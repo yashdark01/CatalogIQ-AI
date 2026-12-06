@@ -14,7 +14,7 @@ from app.core.security import create_access_token
 from app.core.storage import put_object
 from app.main import app
 from app.models import ImportJob
-from app.worker import _renew_lease_loop, process_import, recover_stale_jobs
+from app.worker import LeaseBusyError, _renew_lease_loop, process_import, recover_stale_jobs
 from tests.conftest import TestSession, _make_supplier, _make_tenant, _make_user
 
 
@@ -100,7 +100,7 @@ async def test_lease_renewal_and_stale_job_recovery(db: AsyncSession):
     assert ttl > 10
     await redis.delete(lease_key)
 
-    # 3. Concurrent process_import calls: only one executes, second skips due to lock
+    # 3. Concurrent process_import calls: only one executes, second raises LeaseBusyError so stream consumer defers
     csv_bytes = b"supplier_sku,title,brand,price,currency\nLCK-1,Locked Keyboard,Keychron,99.00,USD\n"
     s3_key = f"tenants/{t.id}/suppliers/{sup.id}/imports/locktest/source"
     await put_object(s3_key, csv_bytes, "text/csv")
@@ -119,10 +119,15 @@ async def test_lease_renewal_and_stale_job_recovery(db: AsyncSession):
     db.add(locked_job)
     await db.commit()
 
-    await asyncio.gather(
+    results = await asyncio.gather(
         process_import(locked_job.id, session_factory=TestSession),
         process_import(locked_job.id, session_factory=TestSession),
+        return_exceptions=True,
     )
+    busy_errors = [r for r in results if isinstance(r, LeaseBusyError)]
+    unexpected_errors = [r for r in results if isinstance(r, Exception) and not isinstance(r, LeaseBusyError)]
+    assert unexpected_errors == []
+    assert len(busy_errors) == 1
     await db.refresh(locked_job)
     assert locked_job.status == "COMPLETED"
     assert locked_job.processed_rows == 1

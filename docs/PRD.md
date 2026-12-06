@@ -70,12 +70,12 @@ The platform enforces tenant isolation (`tenant_id`) and role-based access contr
 - **Multi-Tenancy:** Every query and mutation filters by `tenant_id`. Cross-tenant resource lookups return `404`.
 - **Idempotency & Concurrency:** Worker uses Redis lease locks (`acquire_lease`) and idempotent batch persistence; review decisions use optimistic version checks.
 - **UI/UX Consistency:** Shared `PageHeader`, `Skeleton` loaders, `EmptyState` placeholders, responsive `overflow-x-auto` tables, and persistent light/dark theme.
-- **Testability:** Full automated `pytest` coverage (73 tests) against Postgres, Redis, and MinIO.
+- **Testability:** Full automated `pytest` coverage (138 backend tests) against Postgres, Redis, and MinIO, plus Vitest frontend unit tests (11 cases) and Playwright E2E workflows.
 
 ---
 
 ## 5. Current Status vs. Production Roadmap
-- **Client Demo Ready:** All 32 API endpoints, worker pipelines, and 9 frontend routes are implemented and verified.
+- **Platform Implemented & Hardened:** REST API endpoints, worker pipelines with monotonic fencing & outbox/event deduplication, atomic model-aware AI budgets, SSRF DNS-pinned scheduled feeds, and 9 frontend routes are implemented and verified.
 - **Production Hardening Roadmap:**
   1. Set `secure=True` on session cookies behind HTTPS and enforce a 32+ byte `JWT_SECRET`.
   2. Replace sandbox channel adapters with live Amazon SP-API / Shopify / Flipkart OAuth integrations.
