@@ -11,15 +11,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.ai.graph import EnrichmentOutput, EvidenceField, build_enrichment_graph, run_enrichment
+from app.ai.graph import EnrichmentOutput, EvidenceField, run_enrichment
 from app.models import CanonicalProduct, ImportJob, ReviewTask, Supplier, SupplierProduct, Tenant, User
 from app.services.enrichment_service import enrich_import_job
-from app.services.mapping.alias_matcher import match_header_by_alias
-from app.services.mapping.canonical_schema import AMBIGUOUS_SOURCE_FIELDS
 from app.services.mapping.engine import generate_mapping_suggestions
-from app.services.mapping.header_normalizer import normalise_header, normalise_headers_with_collisions
+from app.services.mapping.header_normalizer import normalise_headers_with_collisions
 from app.services.mapping.profiler import profile_file_bytes
 
 
@@ -62,7 +60,7 @@ def compute_extraction_metrics(
     total_latency_ms = 0.0
     total_tokens = 0
 
-    for pred, item in zip(predictions, dataset):
+    for pred, item in zip(predictions, dataset, strict=False):
         exp = item["expected"]
         val_out = pred.get("validated_output") or {}
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
-import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
 from urllib.parse import urlparse

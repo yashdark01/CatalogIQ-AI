@@ -19,13 +19,13 @@ except ImportError:  # pragma: no cover - graceful fallback if prometheus-client
         def observe(self, *args, **kwargs):
             pass
 
-    def Counter(*args, **kwargs):  # type: ignore[misc]
+    def Counter(*args, **kwargs):
         return _NoopMetric()
 
-    def Gauge(*args, **kwargs):  # type: ignore[misc]
+    def Gauge(*args, **kwargs):
         return _NoopMetric()
 
-    def Histogram(*args, **kwargs):  # type: ignore[misc]
+    def Histogram(*args, **kwargs):
         return _NoopMetric()
 
     def generate_latest() -> bytes:

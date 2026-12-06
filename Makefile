@@ -22,7 +22,7 @@ ps:
 
 ## Seed the demo tenant, admin user, and supplier
 seed:
-	docker compose run --rm api uv run python -m app.scripts.seed
+	docker compose run --rm api python -m app.scripts.seed
 
 ## Run pytest against catalogue_test on the host
 ## Requires: Postgres, Redis, MinIO to be running (make up-d first)
@@ -51,4 +51,4 @@ shell-web:
 
 ## Apply Alembic migrations inside the api container
 migrate:
-	docker compose exec api uv run alembic upgrade head
+	docker compose exec api alembic upgrade head

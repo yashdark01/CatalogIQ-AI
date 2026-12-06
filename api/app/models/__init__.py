@@ -19,7 +19,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 try:
@@ -247,6 +247,7 @@ class SupplierMappingProfile(Base):
             unique=True,
             postgresql_where=text("is_active IS TRUE"),
         ),
+        Index("ix_mapping_profiles_tenant_supplier", "tenant_id", "supplier_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -323,6 +324,10 @@ class SupplierProduct(Base):
             ["suppliers.tenant_id", "suppliers.id"],
             name="fk_supplier_product_tenant_supplier",
         ),
+        Index("ix_supplier_products_job_status", "import_job_id", "status"),
+        Index("ix_supplier_products_tenant", "tenant_id"),
+        Index("ix_supplier_products_tenant_job", "tenant_id", "import_job_id"),
+        Index("ix_supplier_products_tenant_sup_status", "tenant_id", "supplier_id", "status"),
         Index("ix_supplier_products_tenant_supplier_created", "tenant_id", "supplier_id", "created_at"),
     )
 
@@ -351,6 +356,9 @@ class CanonicalProduct(Base):
     __tablename__ = "canonical_products"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_canonical_products_tenant_id"),
+        Index("ix_canonical_products_tenant", "tenant_id"),
+        Index("ix_canonical_products_tenant_brand", "tenant_id", "brand"),
+        Index("ix_canonical_products_tenant_model", "tenant_id", "model"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -397,6 +405,7 @@ class ProductIdentifier(Base):
             ["canonical_products.tenant_id", "canonical_products.id"],
             name="fk_identifier_tenant_canonical",
         ),
+        Index("ix_product_identifiers_tenant_val", "tenant_id", "identifier_value"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -522,6 +531,16 @@ class EnrichmentRun(Base):
             ["supplier_products.tenant_id", "supplier_products.id"],
             name="fk_enrichment_tenant_supplier_product",
         ),
+        Index("ix_enrichment_runs_lookup", "tenant_id", "input_hash", "model_name"),
+        Index(
+            "ix_enrichment_runs_cache_lookup",
+            "tenant_id",
+            "input_hash",
+            "model_name",
+            "prompt_version",
+            "schema_version",
+            "status",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -553,6 +572,7 @@ class ReviewTask(Base):
             ["canonical_products.tenant_id", "canonical_products.id"],
             name="fk_review_tenant_canonical",
         ),
+        Index("ix_review_tasks_tenant_status", "tenant_id", "status"),
         Index("ix_review_tasks_tenant_status_created", "tenant_id", "status", "created_at"),
     )
 
@@ -581,6 +601,10 @@ class ReviewTask(Base):
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
+    __table_args__ = (
+        Index("ix_audit_events_tenant_created", "tenant_id", "created_at"),
+        Index("ix_audit_events_tenant_entity_created", "tenant_id", "entity_id", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     tenant_id: Mapped[str] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=False)
@@ -611,6 +635,8 @@ class ChannelListing(Base):
             ["canonical_products.tenant_id", "canonical_products.id"],
             name="fk_listing_tenant_canonical",
         ),
+        Index("ix_channel_listings_tenant_status", "tenant_id", "status"),
+        Index("ix_channel_listings_tenant_status_updated", "tenant_id", "status", "updated_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)

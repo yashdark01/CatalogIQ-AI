@@ -343,7 +343,7 @@ async def match_supplier_product_detailed(
                 for c in missing_for_batch
             ]
             batch_vecs, _batch_tag = await embed_texts_batch_with_meta(batch_texts)
-            for c, bv in zip(missing_for_batch, batch_vecs):
+            for c, bv in zip(missing_for_batch, batch_vecs, strict=False):
                 cand_vectors[c.id] = bv
 
     best_cand: CanonicalProduct | None = None
@@ -387,7 +387,7 @@ async def match_supplier_product_detailed(
         if attr_sim >= 0.50:
             ev.append(f"Attribute value match {attr_sim:.2f}")
 
-        feats = {
+        cand_feats: dict[str, Any] = {
             "identifier": 0.0,
             "brand": brand_match,
             "model": model_match,
@@ -397,7 +397,7 @@ async def match_supplier_product_detailed(
             "degraded_mode": degraded_mode,
             "embedding_model": query_embed_model,
         }
-        s = score_candidate(feats, degraded_lexical_only=degraded_mode)
+        s = score_candidate(cand_feats, degraded_lexical_only=degraded_mode)
         if brand_match and model_match and title_sim >= 0.7:
             s = max(s, 0.95)
         elif brand_match and vector_sim >= 0.90:
@@ -407,7 +407,7 @@ async def match_supplier_product_detailed(
             best_score = s
             best_cand = cand
             best_evidence = ev
-            best_features = feats
+            best_features = cand_feats
             variant_conflict = _has_variant_conflict(attributes, cand.attributes or {})
 
     if best_cand is None or best_score < 0.60:

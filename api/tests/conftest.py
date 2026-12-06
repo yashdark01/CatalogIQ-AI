@@ -1,11 +1,8 @@
 """Pytest configuration and shared fixtures."""
 from __future__ import annotations
 
-import asyncio
-import os
 import uuid
 
-import pytest
 import pytest_asyncio
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import text
@@ -16,7 +13,7 @@ from app.core.db import get_db
 from app.core.security import hash_password
 from app.core.storage import ensure_bucket
 from app.main import app
-from app.models import Base, Supplier, SupplierMembership, Tenant, User
+from app.models import Base, Supplier, Tenant, User
 
 from sqlalchemy.pool import NullPool
 

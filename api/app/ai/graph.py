@@ -166,7 +166,8 @@ def build_enrichment_graph(llm: BaseChatModel):
         visible_payload, evidence_json = _build_visible_payload(norm, raw, MAX_EVIDENCE_CHARS)
         vis_norm = visible_payload.get("normalized_data") or {}
         vis_raw = visible_payload.get("raw_data") or {}
-        norm_attrs = vis_norm.get("attributes") if isinstance(vis_norm.get("attributes"), dict) else {}
+        raw_attrs = vis_norm.get("attributes")
+        norm_attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
 
         keys = set(vis_raw.keys()) | set(vis_norm.keys()) | set(norm_attrs.keys()) | {"title", "description", "brand", "attributes"}
         keys |= {f"raw_data.{k}" for k in vis_raw.keys()}
@@ -381,18 +382,19 @@ def build_enrichment_graph(llm: BaseChatModel):
             out_field["evidence_snippet"] = matched_kw
             return out_field
 
-        validated = {
-            "brand": _check_field(raw_out.get("brand"), "brand"),
-            "model_number": _check_field(raw_out.get("model_number"), "model_number"),
-            "category_path": _check_category(raw_out.get("category_path")),
-            "extracted_attributes": {},
-            "warnings": warnings,
-        }
-
+        extracted_attrs: dict[str, Any] = {}
         for attr_name, attr_val in (raw_out.get("extracted_attributes") or {}).items():
             checked = _check_field(attr_val, attr_name)
             if checked is not None:
-                validated["extracted_attributes"][attr_name] = checked
+                extracted_attrs[attr_name] = checked
+
+        validated: dict[str, Any] = {
+            "brand": _check_field(raw_out.get("brand"), "brand"),
+            "model_number": _check_field(raw_out.get("model_number"), "model_number"),
+            "category_path": _check_category(raw_out.get("category_path")),
+            "extracted_attributes": extracted_attrs,
+            "warnings": warnings,
+        }
 
         latencies = dict(state.get("node_latencies_ms") or {})
         latencies["validate_output"] = round((time.perf_counter() - t_start) * 1000, 3)

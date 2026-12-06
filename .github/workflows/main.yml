@@ -181,7 +181,7 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - run: cd api && uv export --no-hashes --format requirements-txt > /tmp/req.txt && uvx pip-audit -r /tmp/req.txt
+      - run: cd api && uv export --no-hashes --format requirements-txt > /tmp/req.txt && uvx pip-audit --no-deps --disable-pip -r /tmp/req.txt
 
   docker-build:
     name: Docker Compose Build & Prod Config Check

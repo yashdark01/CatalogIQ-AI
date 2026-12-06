@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
 
 from redis.exceptions import ResponseError, TimeoutError as RedisTimeoutError
-from sqlalchemy import case, select, update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker

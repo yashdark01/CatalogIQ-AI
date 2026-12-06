@@ -15,7 +15,6 @@ from app.models import (
     ImportJob,
     ProductMatch,
     ReviewTask,
-    SupplierMembership,
     SupplierOffer,
     SupplierProduct,
 )

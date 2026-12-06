@@ -7,31 +7,27 @@ from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.queue import (
     DLQ_KEY,
-    GROUP_NAME,
     STREAM_KEY,
     outbox_enqueue_import,
     publish_pending_outbox_batch,
 )
-from app.core.redis import get_redis
 from app.core.security import create_access_token
 from app.models import (
     CanonicalProduct,
     ChannelListing,
     ImportJob,
-    OutboxEvent,
     ProductIdentifier,
     SupplierOffer,
     SupplierProduct,
 )
-from app.services.channels import ADAPTERS, _BaseSandboxAdapter
+from app.services.channels import ADAPTERS
 from app.worker import (
+    UnknownOutcomeError,
     _handle_stream_entry,
     _select_best_offer,
     process_publish,
@@ -237,7 +233,7 @@ async def test_publish_idempotency_and_unknown_outcome_reconciliation(
         raise TimeoutError("Connection reset after remote accept")
 
     monkeypatch.setattr(adapter, "publish_listing", _remote_ok_then_timeout)
-    with pytest.raises(Exception):
+    with pytest.raises(UnknownOutcomeError):
         await process_publish(listing.id, session_factory=TestSession)
 
     await db.refresh(listing)

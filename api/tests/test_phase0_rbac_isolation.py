@@ -190,7 +190,7 @@ async def test_custom_cookie_name_and_token_revocation(
 ):
     monkeypatch.setattr(settings, "COOKIE_NAME", "custom_cat_cookie")
     t = await _make_tenant(db, "Cookie Tenant")
-    user = await _make_user(db, t.id, email="cookie@test.com", role="tenant_admin")
+    await _make_user(db, t.id, email="cookie@test.com", role="tenant_admin")
     await db.commit()
 
     login_res = await client.post(

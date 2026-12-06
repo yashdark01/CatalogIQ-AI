@@ -60,7 +60,7 @@ async def backfill_canonical_embeddings(
             vecs, tag = await embed_texts_batch_with_meta(texts)
             if tag == "unavailable":
                 raise RuntimeError("Embedding inference failed during backfill.")
-            for row, vec in zip(rows, vecs):
+            for row, vec in zip(rows, vecs, strict=False):
                 row.embedding = vec
                 row.embedding_model = tag
                 row.embedding_version = EMBEDDING_VERSION

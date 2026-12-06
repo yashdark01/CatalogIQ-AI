@@ -11,7 +11,7 @@ const ROLE_NAV_ACCESS: Record<string, string[]> = {
 
 describe("authSlice & role navigation invariants", () => {
   it("sets and clears user cleanly on logout", () => {
-    const initial = { user: null };
+    const initial = { user: null, initialized: false };
     const signedIn = authReducer(
       initial,
       setUser({ id: "u1", tenant_id: "t1", email: "op@test.com", role: "supplier_operator" })

@@ -20,7 +20,7 @@ async def test_enrich_import_creates_products_offers_and_reviews(
     client: AsyncClient, db: AsyncSession
 ):
     tenant = await _make_tenant(db, "Enrich Tenant")
-    user = await _make_user(db, tenant.id, email="enrich@test.com", role="catalogue_manager")
+    await _make_user(db, tenant.id, email="enrich@test.com", role="catalogue_manager")
     supplier = await _make_supplier(db, tenant.id, "Enrich Supplier")
     await db.commit()
 

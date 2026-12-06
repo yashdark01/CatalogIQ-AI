@@ -123,7 +123,7 @@ def embed_texts_batch_sync_with_meta(texts: list[str]) -> tuple[list[list[float]
     model = _get_embedder()
     if model is not None:
         try:
-            vecs = [[float(x) for x in vec] for vec in model.embed(texts)]
+            vecs: list[list[float] | None] = [[float(x) for x in vec] for vec in model.embed(texts)]
             return vecs, EMBEDDING_MODEL_NAME
         except Exception as exc:
             logger.warning("fastembed batch inference error (%s).", exc)
@@ -166,7 +166,7 @@ async def embed_product_text(
 def cosine_similarity(a: list[float] | None, b: list[float] | None) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    dot = sum(x * y for x, y in zip(a, b))
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     if na == 0.0 or nb == 0.0:

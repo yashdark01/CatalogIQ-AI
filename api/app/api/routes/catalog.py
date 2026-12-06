@@ -12,7 +12,6 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import String, delete, func, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,8 +35,7 @@ from app.core.queue import (
     publish_import_event,
 )
 from app.core.redis import get_redis
-from app.core.security import sha256_hex
-from app.core.storage import put_object, put_object_stream, spool_upload_file
+from app.core.storage import put_object_stream, spool_upload_file
 from app.models import (
     AuditEvent,
     CanonicalProduct,
@@ -449,7 +447,7 @@ async def create_import(
         await db.flush()
         outbox_enqueue_import(db, job.id, tenant_id)
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
         winner_res = await db.execute(
             select(ImportJob).where(
@@ -464,7 +462,7 @@ async def create_import(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Idempotency key already used with a different file",
-            )
+            ) from exc
         return _envelope(_import_out(winner), _rid(request))
     await db.refresh(job)
     await flush_outbox_best_effort()
@@ -955,7 +953,7 @@ async def trigger_enrichment(
     try:
         prov, mod = resolve_provider_and_model(body.provider, body.model)
     except AIConfigError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     if not is_provider_configured(prov):
         raise HTTPException(
@@ -1369,7 +1367,7 @@ async def create_supplier_feed(
     try:
         clean_url = validate_feed_url(body.feed_url)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     sched = SupplierFeedSchedule(
         tenant_id=user.tenant_id,
@@ -1422,7 +1420,7 @@ async def update_supplier_feed(
         try:
             sched.feed_url = validate_feed_url(body.feed_url)
         except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     if body.interval_minutes is not None:
         sched.interval_minutes = body.interval_minutes
     if body.is_enabled is not None:
@@ -1882,7 +1880,7 @@ async def publish_product(
     try:
         get_adapter(body.channel)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     cp = (
         await db.execute(
@@ -1962,18 +1960,18 @@ async def list_listings(
     return _envelope(
         [
             {
-                "id": l.id,
-                "canonical_product_id": l.canonical_product_id,
+                "id": listing.id,
+                "canonical_product_id": listing.canonical_product_id,
                 "canonical_title": title,
                 "brand": brand,
-                "channel": l.channel,
-                "status": l.status,
-                "external_listing_id": l.external_listing_id,
-                "error_message": l.error_message,
-                "published_at": l.published_at.isoformat() if l.published_at else None,
-                "updated_at": l.updated_at.isoformat(),
+                "channel": listing.channel,
+                "status": listing.status,
+                "external_listing_id": listing.external_listing_id,
+                "error_message": listing.error_message,
+                "published_at": listing.published_at.isoformat() if listing.published_at else None,
+                "updated_at": listing.updated_at.isoformat(),
             }
-            for l, title, brand in rows
+            for listing, title, brand in rows
         ],
         _rid(request),
     )
@@ -2177,7 +2175,7 @@ async def inspect_multisupplier_catalog(
                         counts[code] = {"code": code, "name": name, "row_count": 0}
                     counts[code]["row_count"] += 1
         except FileParseError as exc:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
         # Match against existing tenant suppliers
         sup_res = await db.execute(select(Supplier).where(Supplier.tenant_id == user.tenant_id))
